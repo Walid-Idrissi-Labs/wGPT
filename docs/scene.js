@@ -58,7 +58,8 @@ function setBox([top, front, side], x0, x1, y0, y1, z0, z1) {
   setPoints(side, [[x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]]);
 }
 
-const instance = (id) => el("g", { class: BUILT[id] ? "inst is-built" : "inst", "data-part": id }, fig);   // one clickable piece of a part
+// One clickable piece of a part.
+const instance = (id, built = BUILT[id]) => el("g", { class: built ? "inst is-built" : "inst", "data-part": id }, fig);
 const redraw = [];                             // each entry redraws one piece for the current positions
 
 // The plate everything lies on.
@@ -93,8 +94,11 @@ track("backprop", RAIL, (pos) => middle(pos, "probabilities") - 0.6, (pos) => mi
   (a, b) => [[b, RAIL[0]], [a, RAIL[0]], [a, RAIL[1]], [b, RAIL[1]]]);
 
 // The slices standing on the plate, back to front so nearer ones cover farther ones.
+const placed = {};                             // how many slices of each part stand on the plate so far
 LINE.forEach(([id, , height], i) => {
-  const g = instance(id);
+  placed[id] = (placed[id] || 0) + 1;
+  // a part that appears several times can say that only its first sheets exist yet
+  const g = instance(id, BUILT[id] && placed[id] <= (BUILT[id].sheets ?? Infinity));
   const bars = id === "probabilities" ? 7 : 1;                 // probabilities stand as a row of bars
   const y0 = id === "next" ? FRONT - 0.8 : BACK;               // the new token is a single tile
   const boxes = Array.from({ length: bars }, () => makeBox(g));
@@ -225,7 +229,7 @@ fig.addEventListener("click", (e) => {
 });
 
 document.addEventListener("keydown", (e) => {
-  if (e.target.closest?.("input, textarea")) return;   // while typing, the arrow keys move the cursor
+  if (e.target.closest?.("input, textarea, select")) return;   // in a form control the arrow keys belong to the control
   if (e.key === "Escape") return select(null);
   const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
   if (!step) return;

@@ -386,6 +386,127 @@ textarea {
   overflow-wrap: anywhere;
 }
 
+/* ---- the embedding heatmap ---- */
+
+select {
+  max-width: 100%;
+  padding: 8px 12px;
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+  background: #0f0f18;
+  color: var(--ink);
+  color-scheme: dark;                 /* so the list that drops down is dark too */
+  font: 14px/1.5 var(--mono);
+}
+
+.heat {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+  cursor: crosshair;
+  touch-action: manipulation;
+}
+
+.heat.strip { margin-top: 6px; cursor: default; }
+
+.heat .picked {
+  fill: none;
+  stroke: var(--accent-hi);
+  stroke-width: 1.5;
+  vector-effect: non-scaling-stroke;
+  filter: drop-shadow(0 0 3px var(--glow));
+  pointer-events: none;
+}
+
+.heat .hover-cell {
+  fill: none;
+  stroke: var(--ink);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+  pointer-events: none;
+}
+
+.heat text {
+  fill: var(--ink);
+  font: 11px var(--mono);
+  text-anchor: end;
+  dominant-baseline: central;
+}
+
+.columns {
+  display: grid;
+  row-gap: 4px;
+}
+
+.columns button {
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: none;
+  padding: 2px 0;
+  min-width: 0;
+  color: var(--ink-2);
+  font: 12px/1.4 var(--mono);
+  text-align: center;
+}
+
+.columns button.is-same {
+  border-bottom-color: var(--accent);
+  color: var(--ink);
+}
+
+.columns button.is-picked {
+  border-bottom-color: var(--accent-hi);
+  background: rgba(143, 124, 255, 0.14);
+}
+
+.columns .heat { grid-column: 1 / -1; }
+
+.scale { width: 200px; margin-top: 12px; }
+
+.scale div:first-child {
+  height: 8px;
+  border-radius: 4px;
+}
+
+.scale div:last-child {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 4px;
+  color: var(--ink-3);
+  font: 11px/1.4 var(--mono);
+}
+
+.cell-readout {
+  min-height: 1.6em;                  /* one line, so pointing at the table does not move what is below it */
+  margin: 10px 0 0;
+  color: var(--ink-3);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.cell-readout b { color: var(--ink); font-weight: 600; }
+
+.numbers { margin: 12px 0 16px; }
+
+.numbers summary {
+  color: var(--ink-2);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.numbers ol {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(64px, 1fr));
+  gap: 2px 8px;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+  color: var(--ink-2);
+  font: 12px/1.5 var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
 #panel-code {
   display: inline-block;
   margin-top: 14px;
