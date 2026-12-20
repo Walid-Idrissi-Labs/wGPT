@@ -1,0 +1,6 @@
+[project]
+name = "wgpt"
+version = "0.1.0"
+description = "A GPT-style language model built from scratch in numpy"
+requires-python = ">=3.13"
+dependencies = []

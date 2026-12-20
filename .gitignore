@@ -1,0 +1,14 @@
+# private: plans and working notes
+notes/
+
+# data and training artifacts: large, and re-creatable by running the scripts
+data/
+checkpoints/
+
+# python
+.venv/
+__pycache__/
+.pytest_cache/
+
+# macOS
+.DS_Store

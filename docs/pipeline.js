@@ -1,0 +1,93 @@
+// The parts of the model, in the order text passes through them.
+// When the project builds a part, its entry gets `built: true` and a `code` link.
+
+const PARTS = [
+  { id: "text", name: "text", kind: "data",
+    line: "the text going in",
+    about: "A language model does one thing: it reads some text and guesses what comes next. This is the text it reads." },
+
+  { id: "tokenizer", name: "tokenizer", kind: "operation",
+    line: "cuts the text into tokens",
+    about: "Cuts the text into small pieces called tokens and gives each piece a number. The model never sees letters, only these numbers." },
+
+  { id: "ids", name: "token ids", kind: "data",
+    line: "the text as a list of numbers",
+    about: "One number per token, in order. This list is what actually enters the model." },
+
+  { id: "embedding", name: "embedding", kind: "operation",
+    line: "swaps each token for a vector",
+    about: "A big lookup table with one row of numbers for every token the model knows. Each token id is swapped for its row, called a vector. Training is what fills this table with meaning." },
+
+  { id: "position", name: "position", kind: "operation",
+    line: "tells the model where each token sits",
+    about: "A second lookup table, with one row per position in the text. Its row is added to each vector, so the model can tell the first token from the tenth." },
+
+  { id: "vectors", name: "vectors", kind: "data",
+    line: "one vector per token",
+    about: "One vector for each token, side by side. Every block that follows reads these vectors and adds a little to them, so they carry more and more about the text." },
+
+  { id: "norm", name: "layer norm", kind: "operation",
+    line: "keeps the numbers in range",
+    about: "Rescales each vector so its numbers stay in a comfortable range. It keeps training steady when many blocks are stacked." },
+
+  { id: "attention", name: "attention", kind: "operation",
+    line: "where tokens talk to each other",
+    about: "Each token asks a question, every token before it offers an answer, and the best matches are mixed into the asker's vector. This is how a word learns from its context." },
+
+  { id: "mlp", name: "MLP", kind: "operation",
+    line: "where each token thinks alone",
+    about: "A layer of neurons that looks at one vector at a time and adds what it knows. Much of what the model has memorised is thought to live here." },
+
+  { id: "unembedding", name: "unembedding", kind: "operation",
+    line: "turns a vector into scores",
+    about: "The embedding in reverse. It turns the final vector into one score for every token the model knows." },
+
+  { id: "logits", name: "logits", kind: "data",
+    line: "one score per possible token",
+    about: "A raw score for every token the model knows. The higher the score, the more likely that token comes next." },
+
+  { id: "softmax", name: "softmax", kind: "operation",
+    line: "turns scores into probabilities",
+    about: "Turns the scores into probabilities that add up to 1. A setting called temperature makes the choice safer or more adventurous." },
+
+  { id: "probabilities", name: "probabilities", kind: "data",
+    line: "how likely each token is to come next",
+    about: "One bar per token the model knows. Before any training the bars are all about the same height: the model has no idea yet." },
+
+  { id: "next", name: "next token", kind: "data",
+    line: "one token is drawn, then it all runs again",
+    about: "One token is drawn from the probabilities and added to the end of the text. Then the whole pipeline runs again on the longer text. That loop is how the model writes." },
+
+  { id: "loss", name: "loss", kind: "training",
+    line: "how wrong the guess was",
+    about: "During training we know the real next token. The loss is a single number saying how surprised the model was to see it." },
+
+  { id: "backprop", name: "backprop", kind: "training",
+    line: "traces the blame backwards",
+    about: "Works backwards through every part to find how much each number in the model contributed to the loss." },
+
+  { id: "optimizer", name: "optimizer", kind: "training",
+    line: "nudges every number a little",
+    about: "Moves every number in the model a small step in the direction that lowers the loss. Repeated many thousands of times, that is all learning is." },
+];
+
+// What stands on the plate, left to right: [part id, thickness, height].
+// Thin sheets are data on its way through. Thick blocks are operations.
+const LINE = [
+  ["text", 1.5, 0.3],
+  ["tokenizer", 1.5, 2.4],
+  ["ids", 0.14, 0.8],
+  ["embedding", 2.0, 4.0],
+  ["position", 0.8, 3.0],
+  ["vectors", 0.14, 4.0],
+
+  ["norm", 0.3, 4.0], ["attention", 2.4, 4.4], ["norm", 0.3, 4.0], ["mlp", 2.0, 5.6], ["vectors", 0.14, 4.0],   // block 1
+  ["norm", 0.3, 4.0], ["attention", 2.4, 4.4], ["norm", 0.3, 4.0], ["mlp", 2.0, 5.6], ["vectors", 0.14, 4.0],   // block 2
+
+  ["norm", 0.3, 4.0],
+  ["unembedding", 2.0, 4.8],
+  ["logits", 0.14, 5.0],
+  ["softmax", 0.5, 5.0],
+  ["probabilities", 0.5, 1.6],
+  ["next", 0.8, 0.8],
+];
