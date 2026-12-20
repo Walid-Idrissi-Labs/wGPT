@@ -1,4 +1,4 @@
-"""Download a slice of TinyStories, clean it, and report what is in it.
+"""Download a slice of TinyStories, clean it, turn it into token ids, and report what is in it.
 
 Run it with:  uv run python prepare.py
 """
@@ -9,10 +9,11 @@ from collections import Counter
 from pathlib import Path
 from urllib.request import Request, urlopen
 
+from wgpt.tokenizer import END, Tokenizer
+
 URL = "https://huggingface.co/datasets/roneneldan/TinyStories/resolve/main/TinyStoriesV2-GPT4-"
 DATA = Path("data")
 DATA_MB = 200                                   # how much of the 2.2 GB training file to take
-SEPARATOR = "<|endoftext|>"                     # the marker between two stories
 ALPHABET = {chr(code) for code in range(32, 127)} | {"\n"}     # plain keyboard characters
 PLAIN = str.maketrans({"“": '"', "”": '"', "‘": "'", "’": "'", "–": "-", "—": "-", "…": "..."})
 
@@ -38,7 +39,7 @@ def stories(path, chunk_chars=2**20):
     tail, started = "", False
     with open(path, encoding="utf-8", errors="replace") as file:
         while chunk := file.read(chunk_chars):
-            *whole, tail = (tail + chunk).split(SEPARATOR)    # the last piece may continue in the next chunk
+            *whole, tail = (tail + chunk).split(END)    # the last piece may continue in the next chunk
             for story in whole:
                 if started:
                     yield story
@@ -64,10 +65,19 @@ if __name__ == "__main__":
                     continue
                 kept += 1
                 counts.update(story)            # count every character
-                out.write(story + "\n" + SEPARATOR + "\n")
+                out.write(story + END + "\n")    # one marker closes each story
         print(f"{name}: kept {kept:,} stories, dropped {dropped:,}, {counts.total():,} characters")
         print(f"  alphabet ({len(counts)}): {''.join(sorted(counts))!r}")
         print(f"  rarest: {counts.most_common()[:-13:-1]}")
         report[name] = {"kept": kept, "dropped": dropped, "characters": counts.total(), "counts": dict(counts)}
     (DATA / "report.json").write_text(json.dumps(report))
     print("one story:\n" + next(stories(DATA / "valid.txt")).strip())
+
+    tokenizer = Tokenizer(report["train"]["counts"])    # the vocabulary comes from the training text only
+    tokenizer.save(DATA / "vocab.json")
+    for name in report:
+        with open(DATA / f"{name}.txt") as text, open(DATA / f"{name}.bin", "wb") as out:
+            while lines := text.readlines(2**22):       # whole lines, about 4 MB at a time
+                tokenizer.encode("".join(lines).replace(END + "\n", END)).tofile(out)
+        print(f"{name}.bin: {(DATA / f'{name}.bin').stat().st_size // 2:,} tokens")
+    print(f"vocabulary: {tokenizer.vocab_size} tokens")

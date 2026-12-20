@@ -225,6 +225,7 @@ fig.addEventListener("click", (e) => {
 });
 
 document.addEventListener("keydown", (e) => {
+  if (e.target.closest?.("input, textarea")) return;   // while typing, the arrow keys move the cursor
   if (e.key === "Escape") return select(null);
   const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
   if (!step) return;
