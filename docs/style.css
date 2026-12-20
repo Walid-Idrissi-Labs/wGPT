@@ -69,7 +69,8 @@ main {
   padding-right: 1px;
 }
 
-.note {
+.note,
+.caption {
   margin: 0;
   color: var(--ink-3);
   font: 12px/1.4 var(--mono);
@@ -167,7 +168,28 @@ button {
 .inst.is-active .head { fill: #e4dfff; }
 .inst.is-active { filter: drop-shadow(0 0 7px var(--glow)); }
 
+/* Built: a medium violet, brighter edge, no glow. Placed before hover and active so those still win. */
+.inst.is-built polygon { stroke: #b8b0ff; }
+.inst.is-built .top { fill: #3a3470; }
+.inst.is-built .side { fill: #2e2a5c; }
+.inst.is-built .front { fill: #232046; }
+.inst.is-built .flat { fill: #2e2a5c; }
+.inst.is-built .head { fill: #b8b0ff; stroke: none; }
+
+.inst.is-built.is-hover polygon { stroke: #e4dfff; }
+.inst.is-built.is-hover .top { fill: #4a4290; }
+.inst.is-built.is-hover .side { fill: #3b3578; }
+.inst.is-built.is-hover .flat { fill: #3b3578; }
+
+.inst.is-built.is-active polygon { stroke: #e4dfff; }
+.inst.is-built.is-active .top { fill: #5a49d6; }
+.inst.is-built.is-active .side { fill: #4536b0; }
+.inst.is-built.is-active .front { fill: #33288a; }
+.inst.is-built.is-active .flat { fill: #4536b0; }
+.inst.is-built.is-active .head { fill: #e4dfff; }
+
 .has-active .inst:not(.is-active):not(.is-hover) polygon { stroke: rgba(176, 168, 255, 0.2); }
+.has-active .inst.is-built:not(.is-active):not(.is-hover) polygon { stroke: rgba(184, 176, 255, 0.55); }
 
 /* ---- under the card: the list of parts and the panel ---- */
 
@@ -203,6 +225,9 @@ button {
   color: var(--ink-3);
   font: 12px var(--mono);
 }
+
+#legend button.is-built { border-color: rgba(143, 124, 255, 0.45); }
+#legend button.is-built .n { color: var(--accent-hi); }
 
 #legend button.is-hover,
 #legend button:focus-visible {
@@ -252,6 +277,67 @@ button {
   margin-right: 8px;
   border: 1px solid var(--ink-3);
   border-radius: 50%;
+}
+
+.status.is-built::before {
+  border-color: var(--accent-hi);
+  background: var(--accent-hi);
+}
+
+.facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 14px 20px;
+  margin: 0 0 20px;
+}
+
+.facts dt {
+  color: var(--ink-3);
+  font: 12px/1.4 var(--mono);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.facts dd {
+  margin: 2px 0 0;
+  font-size: 20px;
+  font-variant-numeric: tabular-nums;
+}
+
+.caption { margin: 20px 0 8px; }
+
+.tiles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.tiles span {
+  width: 26px;
+  height: 30px;
+  border-radius: 5px;
+  color: var(--ink);
+  font: 14px/30px var(--mono);
+  text-align: center;
+}
+
+.key {
+  margin: 8px 0 0;
+  color: var(--ink-3);
+  font-size: 13px;
+}
+
+.story {
+  max-height: 15em;
+  margin: 0 0 20px;
+  padding: 12px 14px;
+  overflow-y: auto;
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+  color: var(--ink-2);
+  font: 13px/1.6 var(--sans);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 #panel-code {

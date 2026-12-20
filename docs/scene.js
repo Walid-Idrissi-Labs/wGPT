@@ -6,6 +6,7 @@ const fig = document.getElementById("fig");
 const legend = document.getElementById("legend");
 const toggle = document.getElementById("toggle");
 const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const BUILT = typeof DATA === "undefined" ? {} : DATA;   // the page still works without data.js
 
 for (const [id] of LINE) console.assert(PARTS.some((p) => p.id === id), "unknown part on the plate: " + id);
 
@@ -57,7 +58,7 @@ function setBox([top, front, side], x0, x1, y0, y1, z0, z1) {
   setPoints(side, [[x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]]);
 }
 
-const instance = (id) => el("g", { class: "inst", "data-part": id }, fig);   // one clickable piece of a part
+const instance = (id) => el("g", { class: BUILT[id] ? "inst is-built" : "inst", "data-part": id }, fig);   // one clickable piece of a part
 const redraw = [];                             // each entry redraws one piece for the current positions
 
 // The plate everything lies on.
@@ -166,16 +167,34 @@ function select(id) {
   for (const button of legend.children) button.setAttribute("aria-pressed", button.dataset.part === active?.id);
   history.replaceState(null, "", "#" + (active ? active.id : ""));   // only the #part changes, so it works from file:// too
 
-  const built = PARTS.filter((p) => p.built).length;
+  const built = PARTS.filter((p) => BUILT[p.id]).length;
   document.getElementById("progress").textContent = built + " of " + PARTS.length + " parts built";
-  document.getElementById("panel-kind").textContent = active ? number(active) + " · " + active.kind : "the pipeline";
-  document.getElementById("panel-name").textContent = active ? active.name : "Nothing is built yet";
+  document.getElementById("panel-kind").textContent = active ? number(active) + " · " + active.kind : "overview";
+  document.getElementById("panel-name").textContent = active ? active.name : "The pipeline";
   document.getElementById("panel-about").textContent = active ? active.about
-    : "Each outline is one part of the model, laid out in the order the text passes through it. Pick a part to see what it will do.";
-  document.getElementById("panel-status").textContent = !active ? "" : active.built ? "Built" : "Not built yet";
+    : "Each block is one part of the model, in the order the text passes through it. Brighter blocks are built and show real numbers; the rest are outlines of what is coming. Pick any part to see what it does.";
+  const data = active && BUILT[active.id];
+  const status = document.getElementById("panel-status");
+  status.textContent = !active ? "" : data ? "Built" : "Not built yet";
+  status.classList.toggle("is-built", !!data);
   const code = document.getElementById("panel-code");
-  code.hidden = !active?.code;
-  if (active?.code) code.href = active.code;
+  code.hidden = !data;
+  if (data) code.href = data.code;
+
+  const facts = document.getElementById("panel-facts");
+  facts.replaceChildren();
+  for (const [label, value] of data?.facts || []) {
+    const pair = document.createElement("div");   // keeps each label above its own value in the grid
+    const dt = document.createElement("dt");
+    const dd = document.createElement("dd");
+    dt.textContent = label;
+    dd.textContent = value;
+    pair.append(dt, dd);
+    facts.append(pair);
+  }
+  const view = document.getElementById("panel-view");
+  view.replaceChildren();
+  if (data && typeof VIEWS !== "undefined" && VIEWS[active.id]) VIEWS[active.id](data, view);
 
   say(active);
   if (active) setOpen(true);
@@ -185,6 +204,7 @@ for (const part of PARTS) {
   const button = document.createElement("button");
   button.type = "button";
   button.dataset.part = part.id;
+  button.classList.toggle("is-built", !!BUILT[part.id]);
   const n = document.createElement("span");
   n.className = "n";
   n.textContent = number(part);
