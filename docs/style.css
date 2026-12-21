@@ -419,12 +419,56 @@ select {
   pointer-events: none;
 }
 
-.heat .hover-cell {
+.heat .hover-cell,
+.bars .hover-cell {
   fill: none;
   stroke: var(--ink);
   stroke-width: 1;
   vector-effect: non-scaling-stroke;
   pointer-events: none;
+}
+
+.bars {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+  cursor: crosshair;
+  touch-action: manipulation;
+}
+
+.bars .tick-line {
+  stroke: var(--edge);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+
+.bars .tick-line.is-zero { stroke: #3f3f5c; }   /* the line the bars grow from, one step brighter */
+
+.bars .tick {
+  fill: var(--ink-3);
+  font: 11px var(--mono);
+  text-anchor: end;
+  dominant-baseline: central;
+}
+
+.bars .bar-label {
+  fill: var(--ink);
+  font: 11px var(--mono);
+  text-anchor: middle;
+}
+
+.column-mark {
+  position: relative;
+  height: 18px;
+}
+
+.column-mark span {
+  position: absolute;
+  bottom: 2px;
+  transform: translateX(-50%);
+  color: var(--ink);
+  font: 12px/1 var(--mono);
 }
 
 .heat text {

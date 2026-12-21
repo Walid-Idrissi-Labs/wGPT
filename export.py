@@ -11,11 +11,12 @@ import numpy as np
 
 from prepare import DATA, stories
 from wgpt.embedding import Embedding
+from wgpt.linear import Linear
+from wgpt.model import GPT, Config
 from wgpt.tokenizer import UNKNOWN, Tokenizer
 
 REPO = "https://github.com/Walid-Idrissi-Labs/wGPT/blob/main/"
 ROOT = Path(__file__).resolve().parent
-D_MODEL = 64                # numbers per token: the width of the whole model
 SEED = 0                    # the same seed gives the same starting numbers on every run
 
 
@@ -35,6 +36,11 @@ def rounded(array):
     return np.round(array.astype(np.float64), 4).tolist()      # as 64-bit, so the file says 0.0123, not 0.012299999594688416
 
 
+def largest(array):
+    """The size of the largest number in the array. The page colours and scales every number against it."""
+    return round(float(np.abs(array).max()), 4)
+
+
 # ---- text: what prepare.py counted ----
 report = json.loads((DATA / "report.json").read_text())["train"]
 alphabet = sorted(report["counts"].items(), key=lambda pair: -pair[1])     # most common first
@@ -47,13 +53,16 @@ train = np.memmap(DATA / "train.bin", dtype=np.uint16, mode="r")           # rea
 valid = np.memmap(DATA / "valid.bin", dtype=np.uint16, mode="r")
 checks = ["Once upon a time", 'She said, "Hello!"\nThen she ran.', "x = 2", "café", "The end.<|endoftext|>Once"]
 
-# ---- embedding: the table as it starts, before any training ----
-embedding = Embedding(tokenizer.vocab_size, D_MODEL, np.random.default_rng(SEED))
-scale = round(float(np.abs(embedding.weight).max()), 4)                    # the page colours every number against the largest one
+# ---- the model as it starts, before any training ----
+config = Config(vocab_size=tokenizer.vocab_size)
+model = GPT(config, np.random.default_rng(SEED))
+embedding, unembedding = model.embedding, model.unembedding
 
-# ---- vectors: what the embedding gives for the start of the training text ----
+# ---- the start of the training text, pushed through the model one part at a time ----
 start = train[:24]                                                         # the same text the token ids part shows
 vectors = embedding.forward(start)                                         # (T, C): one row of the table per token
+logits = unembedding.forward(vectors)                                      # (T, V): for each token, a score per possible next token
+assert np.allclose(logits, model.forward(start[None])[0], atol=1e-7)       # the same numbers the model gives in one go
 
 page = {
     "text": {
@@ -89,24 +98,47 @@ page = {
     "embedding": {
         "code": link(Embedding),
         "facts": [
-            ["rows, one per token", str(tokenizer.vocab_size)],
-            ["numbers per token", str(D_MODEL)],
+            ["rows, one per token", str(config.vocab_size)],
+            ["numbers per token", str(config.d_model)],
             ["numbers in the table", f"{embedding.weight.size:,}"],
         ],
-        "scale": scale,
+        "scale": largest(embedding.weight),
         "table": rounded(embedding.weight),                                # (V, C): one row per token
     },
     "vectors": {
         "code": link(Embedding.forward),
         "facts": [
             ["tokens shown", str(len(start))],
-            ["numbers per token", str(D_MODEL)],
+            ["numbers per token", str(config.d_model)],
             ["numbers in all", f"{vectors.size:,}"],
         ],
         "sheets": 1,                                                       # of the "vectors" sheets in the drawing, only the first exists so far
-        "scale": scale,
+        "scale": largest(embedding.weight),                                # the same range as the table the vectors come from
         "tokens": start.tolist(),
         "table": rounded(vectors),                                         # (T, C): one row per token of the text
+    },
+    "unembedding": {
+        "code": link(Linear),
+        "facts": [
+            ["numbers in", str(config.d_model)],
+            ["scores out", str(config.vocab_size)],
+            ["weights", f"{unembedding.weight.size:,}"],
+            ["biases", str(unembedding.bias.size)],
+        ],
+        "scale": largest(unembedding.weight),
+        "weight": rounded(unembedding.weight),                             # (C, V): one column per token
+        "bias": rounded(unembedding.bias),                                 # (V,)
+    },
+    "logits": {
+        "code": link(GPT.forward),
+        "facts": [
+            ["tokens shown", str(len(start))],
+            ["scores per token", str(config.vocab_size)],
+            ["scores in all", f"{logits.size:,}"],
+        ],
+        "scale": largest(logits),
+        "tokens": start.tolist(),
+        "table": rounded(logits),                                          # (T, V): one row of scores per token of the text
     },
 }
 
