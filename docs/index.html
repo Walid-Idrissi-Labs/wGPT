@@ -6,66 +6,74 @@
   <meta name="color-scheme" content="dark">
   <title>wGPT · a GPT built from scratch</title>
   <meta name="description" content="A GPT-style language model built from scratch in numpy. One page shows the whole pipeline and what each part does.">
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="style.css?v=8">
 </head>
 <body>
-  <main>
-    <section class="card" aria-label="The wGPT pipeline">
-      <header class="card-top">
-        <div class="brand">
-          <svg class="logo" viewBox="0 0 56.1 45.2" aria-hidden="true">
-            <defs>
-              <linearGradient id="violet" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="45.2">
-                <stop offset="0" stop-color="#d3ccff"/>
-                <stop offset="1" stop-color="#6b54ff"/>
-              </linearGradient>
-            </defs>
-            <g fill="url(#violet)">
-              <rect x="1.0" y="1.0" width="7.6" height="4.0" rx="2.0"/><rect x="23.5" y="1.0" width="9.1" height="4.0" rx="2.0"/><rect x="47.5" y="1.0" width="7.6" height="4.0" rx="2.0"/>
-              <rect x="1.8" y="6.6" width="7.6" height="4.0" rx="2.0"/><rect x="21.2" y="6.6" width="12.1" height="4.0" rx="2.0"/><rect x="45.2" y="6.6" width="7.6" height="4.0" rx="2.0"/>
-              <rect x="2.5" y="12.2" width="7.6" height="4.0" rx="2.0"/><rect x="19.0" y="12.2" width="15.1" height="4.0" rx="2.0"/><rect x="43.0" y="12.2" width="7.6" height="4.0" rx="2.0"/>
-              <rect x="3.2" y="17.8" width="7.6" height="4.0" rx="2.0"/><rect x="16.8" y="17.8" width="7.6" height="4.0" rx="2.0"/><rect x="27.2" y="17.8" width="7.6" height="4.0" rx="2.0"/><rect x="40.8" y="17.8" width="7.6" height="4.0" rx="2.0"/>
-              <rect x="4.0" y="23.4" width="7.6" height="4.0" rx="2.0"/><rect x="14.5" y="23.4" width="7.6" height="4.0" rx="2.0"/><rect x="28.0" y="23.4" width="7.6" height="4.0" rx="2.0"/><rect x="38.5" y="23.4" width="7.6" height="4.0" rx="2.0"/>
-              <rect x="4.8" y="29.0" width="15.1" height="4.0" rx="2.0"/><rect x="28.8" y="29.0" width="15.1" height="4.0" rx="2.0"/>
-              <rect x="5.5" y="34.6" width="12.1" height="4.0" rx="2.0"/><rect x="29.5" y="34.6" width="12.1" height="4.0" rx="2.0"/>
-              <rect x="6.2" y="40.2" width="9.1" height="4.0" rx="2.0"/><rect x="30.2" y="40.2" width="9.1" height="4.0" rx="2.0"/>
-            </g>
-          </svg>
-          <span class="wordmark"><i>w</i>GPT</span>
-        </div>
-        <p class="note" id="progress"></p>
-      </header>
-
-      <div class="stage">
-        <svg id="fig" role="img" aria-label="The model drawn as a row of parts lying on a base plate. The list below names each part."></svg>
+  <div class="app">
+    <aside class="side">
+      <a class="brand" id="home" href="#" aria-label="wGPT, back to the whole pipeline">
+        <svg class="logo" viewBox="0 0 56.1 45.2" aria-hidden="true">
+          <defs>
+            <linearGradient id="violet" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="45.2">
+              <stop offset="0" stop-color="#d3ccff"/>
+              <stop offset="1" stop-color="#6b54ff"/>
+            </linearGradient>
+          </defs>
+          <g fill="url(#violet)">
+            <rect x="1.0" y="1.0" width="7.6" height="4.0" rx="2.0"/><rect x="23.5" y="1.0" width="9.1" height="4.0" rx="2.0"/><rect x="47.5" y="1.0" width="7.6" height="4.0" rx="2.0"/>
+            <rect x="1.8" y="6.6" width="7.6" height="4.0" rx="2.0"/><rect x="21.2" y="6.6" width="12.1" height="4.0" rx="2.0"/><rect x="45.2" y="6.6" width="7.6" height="4.0" rx="2.0"/>
+            <rect x="2.5" y="12.2" width="7.6" height="4.0" rx="2.0"/><rect x="19.0" y="12.2" width="15.1" height="4.0" rx="2.0"/><rect x="43.0" y="12.2" width="7.6" height="4.0" rx="2.0"/>
+            <rect x="3.2" y="17.8" width="7.6" height="4.0" rx="2.0"/><rect x="16.8" y="17.8" width="7.6" height="4.0" rx="2.0"/><rect x="27.2" y="17.8" width="7.6" height="4.0" rx="2.0"/><rect x="40.8" y="17.8" width="7.6" height="4.0" rx="2.0"/>
+            <rect x="4.0" y="23.4" width="7.6" height="4.0" rx="2.0"/><rect x="14.5" y="23.4" width="7.6" height="4.0" rx="2.0"/><rect x="28.0" y="23.4" width="7.6" height="4.0" rx="2.0"/><rect x="38.5" y="23.4" width="7.6" height="4.0" rx="2.0"/>
+            <rect x="4.8" y="29.0" width="15.1" height="4.0" rx="2.0"/><rect x="28.8" y="29.0" width="15.1" height="4.0" rx="2.0"/>
+            <rect x="5.5" y="34.6" width="12.1" height="4.0" rx="2.0"/><rect x="29.5" y="34.6" width="12.1" height="4.0" rx="2.0"/>
+            <rect x="6.2" y="40.2" width="9.1" height="4.0" rx="2.0"/><rect x="30.2" y="40.2" width="9.1" height="4.0" rx="2.0"/>
+          </g>
+        </svg>
+        <span class="wordmark"><i>w</i>GPT</span>
+      </a>
+      <div id="wheel" role="listbox" tabindex="0" aria-label="Parts of the model"></div>
+      <div class="side-foot">
+        <a class="repo" href="https://github.com/Walid-Idrissi-Labs/wGPT" target="_blank" rel="noopener noreferrer">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+          <span>Code on GitHub</span>
+        </a>
       </div>
-
-      <footer class="card-bottom">
-        <div class="controls">
-          <button id="toggle" type="button">Close it up</button>
-          <span class="note">click a part · ← → to step through</span>
+    </aside>
+    <main>
+      <section aria-label="The wGPT pipeline">
+        <div class="stage">
+          <svg id="fig" role="img" aria-label="The model drawn as a row of parts lying on a base plate. The list called Parts of the model names each one."></svg>
         </div>
-        <p class="readout" id="readout" aria-live="polite"></p>
-      </footer>
-    </section>
 
-    <section class="below">
-      <nav id="legend" aria-label="Parts of the model"></nav>
+        <footer class="card-bottom">
+          <div class="controls">
+            <button id="toggle" type="button">Close it up</button>
+            <span class="note">scroll the wheel on the left, or click a part</span>
+          </div>
+          <p class="readout" id="readout" aria-live="polite"></p>
+        </footer>
+      </section>
+
       <article id="panel" aria-live="polite">
         <p class="note" id="panel-kind"></p>
         <h2 id="panel-name"></h2>
         <p id="panel-about"></p>
+        <div id="panel-flow"></div>
         <dl class="facts" id="panel-facts"></dl>
         <div id="panel-view"></div>
         <p class="status" id="panel-status"></p>
         <a id="panel-code" target="_blank" rel="noopener noreferrer" hidden>Read the code</a>
       </article>
-    </section>
-  </main>
+    </main>
+  </div>
 
-  <script src="pipeline.js"></script>
-  <script src="data.js"></script>
-  <script src="views.js"></script>
-  <script src="scene.js"></script>
+  <!-- the number after ?v= goes up when this page and its files must be fetched together again -->
+  <script src="pipeline.js?v=8"></script>
+  <script src="data.js?v=8"></script>
+  <script src="views.js?v=8"></script>
+  <script src="glass.js?v=8"></script>
+  <script src="wheel.js?v=8"></script>
+  <script src="scene.js?v=8"></script>
 </body>
 </html>

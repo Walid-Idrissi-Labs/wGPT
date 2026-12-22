@@ -1,12 +1,12 @@
 // The parts of the model, in the order text passes through them.
-// When the project builds a part, its entry gets `built: true` and a `code` link.
+// For an operation, `takes` and `gives` name the data part it reads and the one it writes.
 
 const PARTS = [
   { id: "text", name: "text", kind: "data",
     line: "the text going in",
     about: "A language model does one thing: it reads some text and guesses what comes next. This is the text it reads." },
 
-  { id: "tokenizer", name: "tokenizer", kind: "operation",
+  { id: "tokenizer", name: "tokenizer", kind: "operation", takes: "text", gives: "ids",
     line: "cuts the text into tokens",
     about: "Cuts the text into small pieces called tokens and gives each piece a number. The model never sees letters, only these numbers." },
 
@@ -14,7 +14,7 @@ const PARTS = [
     line: "the text as a list of numbers",
     about: "One number per token, in order. This list is what actually enters the model." },
 
-  { id: "embedding", name: "embedding", kind: "operation",
+  { id: "embedding", name: "embedding", kind: "operation", takes: "ids", gives: "vectors",
     line: "swaps each token for a vector",
     about: "A big lookup table with one row of numbers for every token the model knows. Each token id is swapped for its row, called a vector. Training is what fills this table with meaning." },
 
@@ -38,7 +38,7 @@ const PARTS = [
     line: "where each token thinks alone",
     about: "A layer of neurons that looks at one vector at a time and adds what it knows. Much of what the model has memorised is thought to live here." },
 
-  { id: "unembedding", name: "unembedding", kind: "operation",
+  { id: "unembedding", name: "unembedding", kind: "operation", takes: "vectors", gives: "logits",
     line: "turns a vector into scores",
     about: "The embedding in reverse. It turns the final vector into one score for every token the model knows." },
 
@@ -46,7 +46,7 @@ const PARTS = [
     line: "one score per possible token",
     about: "A raw score for every token the model knows. The higher the score, the more likely that token comes next." },
 
-  { id: "softmax", name: "softmax", kind: "operation",
+  { id: "softmax", name: "softmax", kind: "operation", takes: "logits", gives: "probabilities",
     line: "turns scores into probabilities",
     about: "Turns the scores into probabilities that add up to 1. A setting called temperature makes the choice safer or more adventurous." },
 

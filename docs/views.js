@@ -90,21 +90,48 @@ const tokenName = (id) => {
   return id === 0 ? "END" : id === 1 ? "unknown" : NAMED[t] || '"' + t + '"';
 };
 
+// a table of numbers as a picture with one pixel per number, given as the address of that picture
+const tablePicture = (rows, cols, colour, value) => {
+  const canvas = document.createElement("canvas");
+  canvas.width = cols;
+  canvas.height = rows;
+  const ctx = canvas.getContext("2d");
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      ctx.fillStyle = colour(value(r, c));
+      ctx.fillRect(c, r, 1, 1);
+    }
+  }
+  return canvas.toDataURL();
+};
+
 // a grid of coloured cells as one SVG; value(r, c) is the number shown in each cell
 const heatGrid = (rows, cols, px, py, gutter, colour, value) => {
   const W = gutter + cols * px, H = rows * py;
   const svg = svgNode("svg", { class: "heat", viewBox: "0 0 " + W + " " + H, role: "img" });
-  const group = svgNode("g", { "shape-rendering": "crispEdges" });
-  const rects = [];
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) {
-      const rect = svgNode("rect", { x: gutter + c * px, y: r * py, width: px - 1, height: py - 1 });
-      rects.push(rect);
-      group.appendChild(rect);
+  let paint;
+  if (rows * cols > 500) {
+    // A big table is one picture, with the lines between the cells drawn over it.
+    // One element for each of thousands of cells makes a part slow to open on a small machine.
+    const image = svgNode("image", { x: gutter, width: cols * px, height: H, preserveAspectRatio: "none" });
+    let lines = "";
+    for (let c = 1; c <= cols; c++) lines += "M" + (gutter + c * px - 0.5) + " 0V" + H;
+    for (let r = 1; r <= rows; r++) lines += "M" + gutter + " " + (r * py - 0.5) + "H" + W;
+    svg.append(image, svgNode("path", { class: "gaps", d: lines }));
+    paint = () => image.setAttribute("href", tablePicture(rows, cols, colour, value));
+  } else {
+    const group = svgNode("g", { "shape-rendering": "crispEdges" });
+    const rects = [];
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const rect = svgNode("rect", { x: gutter + c * px, y: r * py, width: px - 1, height: py - 1 });
+        rects.push(rect);
+        group.appendChild(rect);
+      }
     }
+    svg.appendChild(group);
+    paint = () => rects.forEach((rect, i) => rect.setAttribute("fill", colour(value(Math.floor(i / cols), i % cols))));
   }
-  svg.appendChild(group);
-  const paint = () => rects.forEach((rect, i) => rect.setAttribute("fill", colour(value(Math.floor(i / cols), i % cols))));
   // pointer position in viewBox units, then plain arithmetic
   const cellAt = (e) => {
     const box = svg.getBoundingClientRect();
@@ -152,9 +179,9 @@ const cellReadout = (idle = "Point at a cell to read its number.", digits = 3) =
   node.className = "cell-readout";
   node.setAttribute("aria-live", "off");
   const clear = () => { node.textContent = idle; };
-  const show = (value, text) => {
+  const show = (value, text, shown = digits) => {
     const b = document.createElement("b");
-    b.textContent = signed(value, digits);
+    b.textContent = signed(value, shown);
     node.replaceChildren(b, text);
   };
   clear();
@@ -198,7 +225,7 @@ const tokenRow = (ids, onPick) => {
   const T = ids.length;
   const node = document.createElement("div");
   node.className = "columns";
-  node.style.gridTemplateColumns = "repeat(" + T + ", 1fr)";
+  node.style.gridTemplateColumns = "repeat(" + T + ", minmax(var(--token-min, 0px), 1fr))";   // the stylesheet can ask for a smallest width
   const buttons = ids.map((id, t) => {
     const b = document.createElement("button");
     b.type = "button";
@@ -268,8 +295,89 @@ const barChart = (count, lo, hi, format) => {
   return { svg, draw, indexAt, frame, label };
 };
 
+// the ids of the example this page follows through every part
+const exampleIds = () => DATA.ids.sample.slice(0, DATA.text.example).map((pair) => pair[1]);
+
+let chosen = -1;                                 // which token of the example the visitor last picked, the same in every view
+
+// a heat map of a whole data part: one column per token of the example, too small to read
+const chipGrid = (data, rowHeight, prefix, unit) => {
+  const T = data.table.length, C = data.table[0].length;
+  const grid = heatGrid(C, T, 12, rowHeight, 0, colourScale(data.scale), (r, c) => data.table[c][r]);
+  grid.svg.classList.add("chip");
+  grid.svg.setAttribute("aria-label", prefix + T + " columns of " + C + " " + unit + ".");
+  return grid.svg;
+};
+
+// small pictures of the whole example at each stage of the pipeline
+const CHIP = {
+  text() {
+    const p = document.createElement("p");
+    p.className = "chip-text";
+    p.textContent = DATA.text.start.slice(0, DATA.text.example);
+    return p;
+  },
+  ids() {
+    const row = tileRow();
+    row.classList.add("is-small");
+    row.append(...exampleIds().map((id) => tokenTile(DATA.tokenizer.tokens[id], id)));
+    return row;
+  },
+  vectors: () => chipGrid(DATA.vectors, 2, "The vectors of the example: ", "numbers"),
+  logits: () => chipGrid(DATA.logits, 1.5, "The scores for the example: ", "scores"),
+};
+
+// a part's name as a button that shows that part
+const partLink = (id) => {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "flow-link";
+  b.textContent = PARTS.find((p) => p.id === id).name;
+  b.addEventListener("click", () => select(id));
+  return b;
+};
+
+// a caption with nodes after its text
+const heading = (text, ...nodes) => {
+  const p = caption(text);
+  p.append(...nodes);
+  return p;
+};
+
+// where a part sits in the flow: what comes in and what goes out, or who makes and who reads it
+const flow = (part, box) => {
+  if (part.takes && part.gives) {
+    const arrow = document.createElement("div");
+    arrow.className = "flow-arrow";
+    arrow.setAttribute("aria-hidden", "true");
+    box.append(heading("Comes in: ", partLink(part.takes)), CHIP[part.takes](), arrow,
+      heading("Goes out: ", partLink(part.gives)), DATA[part.gives] ? CHIP[part.gives]() : note("Not built yet."));
+  } else if (part.kind === "data") {
+    const maker = PARTS.find((p) => p.gives === part.id);
+    if (maker) box.append(heading("Made by: ", partLink(maker.id)));
+    else if (part.id === "text") box.append(caption("Comes from"), note("Short stories written in simple English, from the TinyStories dataset."));
+    const readers = PARTS.filter((p) => p.takes === part.id);
+    if (readers.length === 0) return;
+    const nodes = [];
+    readers.forEach((op, i) => {
+      if (i > 0) nodes.push(", ");
+      nodes.push(partLink(op.id));
+      if (!DATA[op.id]) nodes.push(" (not built yet)");
+    });
+    box.append(heading("Read by: ", ...nodes));
+  }
+};
+
 const VIEWS = {
   text(data, box) {
+    const story = document.createElement("pre");
+    story.className = "story";
+    const mark = document.createElement("mark");
+    mark.textContent = data.start.slice(0, data.example);
+    story.append(mark, data.start.slice(data.example));
+    box.append(caption("The start of the training text"), story,
+      note("The highlighted start, " + data.example + " characters, is the example this page follows through every part."));
+
     const counts = data.alphabet;
     const most = counts[0][1];
     const tiles = document.createElement("div");
@@ -289,11 +397,6 @@ const VIEWS = {
     }
     box.append(caption("The " + counts.length + " characters in the text, most common first."), tiles,
       note("Brighter means more common (log scale)."));
-
-    const story = document.createElement("pre");
-    story.className = "story";
-    story.textContent = data.sample;
-    box.append(caption("One of the stories"), story);
   },
   tokenizer(data, box) {
     const tokens = data.tokens;
@@ -301,7 +404,7 @@ const VIEWS = {
     field.rows = 2;
     field.spellcheck = false;
     field.setAttribute("aria-label", "Text to turn into tokens");
-    field.value = "Once upon a time, there was a tiny robot.";
+    field.value = "A tiny robot ate a crêpe.";
     const row = tileRow();
     const count = document.createElement("p");
     count.className = "count";
@@ -313,7 +416,7 @@ const VIEWS = {
     };
     field.addEventListener("input", show);
     show();
-    box.append(caption("Type something"), field, row, count);
+    box.append(caption("Try it: type something"), field, row, count);
 
     let wrong = 0;
     for (const [text, want] of data.checks) {
@@ -332,9 +435,15 @@ const VIEWS = {
   },
 
   ids(data, box) {
+    const n = DATA.text.example;
     const row = tileRow();
-    for (const [token, id] of data.sample) row.appendChild(tokenTile(token, id));
-    box.append(caption("The start of the training text, as the model sees it."), row);
+    data.sample.forEach(([token, id], i) => {
+      const tile = tokenTile(token, id);
+      if (i < n) tile.classList.add("is-example");
+      row.appendChild(tile);
+    });
+    box.append(caption("The start of the training text, as the model sees it."), row,
+      note("The first " + n + " are the example."));
 
     const tokens = DATA.tokenizer.tokens;             // the vocabulary: each token's position is its id
     const vocab = tileRow();
@@ -344,12 +453,13 @@ const VIEWS = {
 
   embedding(data, box) {
     const table = data.table;
-    const tokens = DATA.tokenizer.tokens;
+    const ids = exampleIds();
     const rows = table.length, cols = table[0].length;
     const GUTTER = 30, PX = 8, PY = 5, STRIP = 26;
     const colour = colourScale(data.scale);
     let picked = 0;
 
+    const row = tokenRow(ids, (t) => pick(ids[t], t));
     const picker = tokenPicker((id) => {
       pick(id);
       readout.clear();                               // a reading left from another row would mislead
@@ -363,6 +473,10 @@ const VIEWS = {
     const outline = big.frame("hover-cell");
     const pickLabel = svgNode("text", { class: "pick-label", x: GUTTER - 6 });
     big.svg.appendChild(pickLabel);
+    const used = [...new Set(ids)];                  // a mark in the gutter on each row the example uses
+    for (const id of used) {
+      big.svg.appendChild(svgNode("rect", { class: "used", x: GUTTER - 4, y: id * PY, width: 2, height: PY - 1 }));
+    }
 
     // the picked row on its own, columns lined up under the heatmap
     const strip = heatGrid(1, cols, PX, STRIP, GUTTER, colour, (r, c) => table[picked][c]);
@@ -377,8 +491,11 @@ const VIEWS = {
     const line = note("");                           // says which token is picked
     const numbers = numberList();
 
-    const pick = (id) => {
+    // t is the token of the example to mark: the first place the id occurs, or none
+    const pick = (id, t = ids.indexOf(id)) => {
       picked = id;
+      if (t >= 0) chosen = t;
+      row.mark(t);
       picker.value = id;
       pickRow(id, 0, 1, cols);
       pickLabel.setAttribute("y", id * PY + PY / 2);
@@ -408,13 +525,14 @@ const VIEWS = {
     });
     strip.svg.addEventListener("pointerleave", readout.clear);
 
-    box.append(caption("Pick a token"), picker,
+    box.append(caption("Pick a token of the example, or any token in the list"), row.node, picker,
       caption("The table: " + rows + " rows, one per token. " + cols + " numbers in each."),
+      note("The marks on the left are the " + used.length + " rows the example uses."),
       big.svg, scaleLegend(data.scale), readout.node,
       note("These numbers are random for now. Training will change them."),
       caption("Its row, pulled out"), strip.svg, line, numbers.node);
-    const a = tokens.indexOf("a");
-    pick(a >= 0 ? a : 2);
+    const t0 = chosen >= 0 ? chosen : row.start;
+    pick(ids[t0], t0);
   },
 
   vectors(data, box) {
@@ -451,6 +569,7 @@ const VIEWS = {
     const numbers = numberList();
 
     const pick = (t) => {
+      chosen = t;
       pickCol(0, t, C, 1);
       row.mark(t);
       const n = ids.filter((id) => id === ids[t]).length;
@@ -463,91 +582,137 @@ const VIEWS = {
       scaleLegend(data.scale), readout.node,
       note("Each column is one token's row from the embedding table, with its " + C + " numbers running down."),
       note("These numbers are random for now. Training will change them."), line, numbers.node);
-    pick(row.start);
+    pick(chosen >= 0 ? chosen : row.start);
   },
 
   unembedding(data, box) {
     const weight = data.weight, bias = data.bias;
     const C = weight.length, V = bias.length;
     const colour = colourScale(data.scale);
+    const ids = exampleIds();
+    const vectors = DATA.vectors.table, scores = DATA.logits.table;
+    // the token with the highest score after the t-th token of the example
+    const best = (t) => scores[t].indexOf(Math.max(...scores[t]));
+    let scored = 0;                                  // the token being scored
+    let productMax = 1;                              // the largest absolute product of the pair on show
 
-    const picker = tokenPicker((id) => {
-      pick(id);
+    const row = tokenRow(ids, (t) => {
+      chosen = t;
+      scored = best(t);
+      update();
       readout.clear();
     });
+    if (chosen < 0) chosen = row.start;
+    const picker = tokenPicker((id) => {
+      scored = id;
+      update();
+      readout.clear();
+    });
+    scored = best(chosen);
+
     const mark = document.createElement("div");
     mark.className = "column-mark";
     const letter = document.createElement("span");
     mark.appendChild(letter);
 
+    // the three strips of the worked score
+    const strip = (label, colourOf, valueOf) => {
+      const g = heatGrid(1, C, 8, 18, 0, colourOf, valueOf);
+      g.svg.classList.add("strip");
+      g.svg.setAttribute("aria-label", label);
+      return g;
+    };
+    const inputStrip = strip("The numbers of the input vector, as colours.", colourScale(DATA.vectors.scale),
+      (r, c) => vectors[chosen][c]);
+    const weightStrip = strip("The weights of the token to score, as colours.", colour,
+      (r, c) => weight[c][scored]);
+    const productStrip = strip("The products of the two rows above, as colours.", (v) => colourScale(productMax)(v),
+      (r, c) => vectors[chosen][c] * weight[c][scored]);
+    const inputNote = note(""), weightNote = note("");
+    const sumNote = note("");
+
     const grid = heatGrid(C, V, 6, 5, 0, colour, (r, c) => weight[r][c]);
     grid.svg.setAttribute("aria-label", "Heatmap of the unembedding weights: " + V + " columns, one per token, and " +
       C + " numbers in each column. Red is negative, grey is zero, blue is positive.");
     const pickCol = grid.frame("picked");
-    const outline = grid.frame("hover-cell");
 
-    const strip = heatGrid(1, V, 6, 14, 0, colour, (r, c) => bias[c]);
-    strip.svg.classList.add("strip");
-    strip.svg.setAttribute("aria-label", "The " + V + " biases, one per token, as colours.");
-    const pickBias = strip.frame("picked");
-    const stripOutline = strip.frame("hover-cell");
+    const scoreStrip = heatGrid(1, V, 6, 14, 0, colourScale(DATA.logits.scale), (r, c) => scores[chosen][c]);
+    scoreStrip.svg.classList.add("strip");
+    scoreStrip.svg.setAttribute("aria-label", "All " + V + " scores for the picked input, one per token, as colours.");
+    const pickScore = scoreStrip.frame("picked");
+
+    const biasStrip = heatGrid(1, V, 6, 14, 0, colour, (r, c) => bias[c]);
+    biasStrip.svg.classList.add("strip");
+    biasStrip.svg.setAttribute("aria-label", "The " + V + " biases, one per token, as colours.");
+    const pickBias = biasStrip.frame("picked");
 
     const readout = cellReadout();
-    const readWeight = (r, c) => readout.show(weight[r][c],
-      " is weight " + (r + 1) + " of " + C + " for " + tokenName(c) + " (token " + c + ")");
-    const readBias = (c) => readout.show(bias[c], " is the bias for " + tokenName(c) + " (token " + c + ")");
+    const input = () => tokenName(ids[chosen]);
+    const name = (j) => tokenName(j) + " (token " + j + ")";
+    // every grid and strip says what its number is; the last argument is whether a click picks the token to score
+    const wire = (g, read, clickable) => {
+      const outline = g.frame("hover-cell");
+      g.svg.addEventListener("pointermove", (e) => {
+        const at = g.cellAt(e);
+        if (!at) { outline(); return readout.clear(); }
+        outline(at[0], at[1]);
+        read(at[0], at[1]);
+      });
+      g.svg.addEventListener("pointerleave", () => { outline(); readout.clear(); });
+      if (!clickable) return;
+      g.svg.addEventListener("click", (e) => {
+        const at = g.cellAt(e);
+        if (!at) return;
+        scored = at[1];
+        update();
+        read(at[0], at[1]);
+      });
+    };
+    wire(inputStrip, (r, c) => readout.show(vectors[chosen][c],
+      " is number " + (c + 1) + " of " + C + " in the vector of " + input()));
+    wire(weightStrip, (r, c) => readout.show(weight[c][scored],
+      " is weight " + (c + 1) + " of " + C + " for " + name(scored)));
+    wire(productStrip, (r, c) => readout.show(vectors[chosen][c] * weight[c][scored],
+      " is product " + (c + 1) + " of " + C, 4));
+    wire(grid, (r, c) => readout.show(weight[r][c],
+      " is weight " + (r + 1) + " of " + C + " for " + name(c)), true);
+    wire(scoreStrip, (r, c) => readout.show(scores[chosen][c],
+      " is the score of " + tokenName(c) + " after " + input(), 4), true);
+    wire(biasStrip, (r, c) => readout.show(bias[c], " is the bias for " + name(c)), true);
 
-    grid.svg.addEventListener("pointermove", (e) => {
-      const at = grid.cellAt(e);
-      if (!at) { outline(); return readout.clear(); }
-      outline(at[0], at[1]);
-      readWeight(at[0], at[1]);
-    });
-    grid.svg.addEventListener("pointerleave", () => { outline(); readout.clear(); });
-    grid.svg.addEventListener("click", (e) => {
-      const at = grid.cellAt(e);
-      if (!at) return;
-      pick(at[1]);
-      readWeight(at[0], at[1]);
-    });
-    strip.svg.addEventListener("pointermove", (e) => {
-      const at = strip.cellAt(e);
-      if (!at) { stripOutline(); return readout.clear(); }
-      stripOutline(0, at[1]);
-      readBias(at[1]);
-    });
-    strip.svg.addEventListener("pointerleave", () => { stripOutline(); readout.clear(); });
-    strip.svg.addEventListener("click", (e) => {
-      const at = strip.cellAt(e);
-      if (!at) return;
-      pick(at[1]);
-      readBias(at[1]);
-    });
-
-    const line = note("");                           // says which token is picked
     const numbers = numberList("weights");
 
-    const pick = (id) => {
-      picker.value = id;
-      pickCol(0, id, C, 1);
-      pickBias(0, id, 1, 1);
-      letter.textContent = glyph(id);
-      letter.style.left = ((id + 0.5) / V * 100) + "%";
-      line.textContent = tokenName(id) + " is token " + id + ". Its column holds " + C +
-        " weights, and its bias is " + signed(bias[id]) + ".";
-      numbers.fill(weight.map((row) => row[id]));
+    const update = () => {
+      const products = vectors[chosen].map((v, c) => v * weight[c][scored]);
+      productMax = Math.max(...products.map(Math.abs), 1e-9);
+      picker.value = scored;
+      row.mark(chosen);
+      pickCol(0, scored, C, 1);
+      pickBias(0, scored, 1, 1);
+      pickScore(0, scored, 1, 1);
+      letter.textContent = glyph(scored);
+      letter.style.left = ((scored + 0.5) / V * 100) + "%";
+      for (const g of [inputStrip, weightStrip, productStrip, scoreStrip]) g.paint();
+      inputNote.textContent = "The vector of " + input() + ", " + C + " numbers:";
+      weightNote.textContent = "times the weights of " + tokenName(scored) + ", number by number:";
+      sumNote.textContent = "Added up, plus the bias of " + tokenName(scored) + " (" + signed(bias[scored]) +
+        "), they make its score: " + signed(scores[chosen][scored], 4) + ".";
+      numbers.fill(weight.map((r) => r[scored]));
     };
 
-    box.append(caption("Pick a token"), picker,
-      caption("The weights: one column per token, " + C + " numbers in each."), mark, grid.svg,
-      caption("The biases: one number per token."), strip.svg,
+    box.append(caption("Pick the token that goes in"), row.node,
+      caption("Pick the token to score"), picker,
+      caption("How that one score is made"),
+      inputNote, inputStrip.svg, weightNote, weightStrip.svg, note("gives " + C + " products:"), productStrip.svg, sumNote,
+      caption("All the weights: one column per token, " + C + " numbers in each."), mark, grid.svg,
+      caption("All " + V + " scores for this input, each under its column."), scoreStrip.svg,
+      caption("The biases: one number per token."), biasStrip.svg,
       scaleLegend(data.scale), readout.node,
-      note("To score a token, the model multiplies the current vector by that token's column, number by number, adds it all up, then adds the token's bias."),
+      note("The legend is for the weights and the biases. The products and the scores are numbers of another size, so each is coloured on its own scale."),
       note("These weights are random for now" + (bias.every((b) => b === 0) ? " and every bias is zero" : "") +
         ". Training will change them."),
-      line, numbers.node);
-    const a = DATA.tokenizer.tokens.indexOf("a");
-    pick(a >= 0 ? a : 2);
+      numbers.node);
+    update();
   },
 
   logits(data, box) {
@@ -567,18 +732,34 @@ const VIEWS = {
     });
     chart.svg.addEventListener("pointerleave", () => { chart.frame(); readout.clear(); });
 
+    const top = document.createElement("ol");        // the five best tokens of the picked row
+    top.className = "top5";
     const line = note("");                           // says what the picked token leads to
     const numbers = numberList("scores", 4);
 
     const pick = (t) => {
       picked = t;
+      chosen = t;
       const scores = table[t];
-      const best = scores.indexOf(Math.max(...scores));
+      const order = scores.map((_, j) => j).sort((a, b) => scores[b] - scores[a]).slice(0, 5);
+      const best = order[0];
       row.mark(t);
       chart.draw(scores);
       chart.label(best, glyph(best));
       chart.svg.setAttribute("aria-label", "The " + V + " scores after " + tokenName(ids[t]) +
         ", one bar per token that could follow. The highest is " + tokenName(best) + ".");
+      top.replaceChildren(...order.map((j) => {
+        const li = document.createElement("li");
+        const b = document.createElement("b");
+        const meter = document.createElement("span");
+        const value = document.createElement("i");
+        b.textContent = glyph(j);
+        meter.className = "meter";
+        meter.style.width = (scores[j] > 0 ? scores[j] / scores[best] * 100 : 0) + "%";
+        value.textContent = signed(scores[j], 4);
+        li.append(b, meter, value);
+        return li;
+      }));
       const n = ids.filter((id) => id === ids[t]).length;
       line.textContent = "After " + tokenName(ids[t]) + " (token " + (t + 1) + " of " + T + "), the highest score goes to " +
         tokenName(best) + ": " + signed(scores[best], 4) + "." +
@@ -589,8 +770,9 @@ const VIEWS = {
 
     box.append(caption("The start of the training text. Pick the token that goes in."), row.node,
       caption("The " + V + " scores that come out, one per token that could follow."), chart.svg, readout.node,
+      caption("The five highest"), top,
       note("Each bar is one token that could come next, in the order of the ids. A higher score means the model finds it more likely."),
       note("These scores come from random weights for now. Training will change them."), line, numbers.node);
-    pick(row.start);
+    pick(chosen >= 0 ? chosen : row.start);
   },
 };

@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from prepare import DATA, stories
+from prepare import DATA
 from wgpt.embedding import Embedding
 from wgpt.linear import Linear
 from wgpt.model import GPT, Config
@@ -18,6 +18,7 @@ from wgpt.tokenizer import UNKNOWN, Tokenizer
 REPO = "https://github.com/Walid-Idrissi-Labs/wGPT/blob/main/"
 ROOT = Path(__file__).resolve().parent
 SEED = 0                    # the same seed gives the same starting numbers on every run
+EXAMPLE = 24                # how many tokens of the training text the page follows through every part
 
 
 def link(thing):
@@ -45,13 +46,15 @@ def largest(array):
 report = json.loads((DATA / "report.json").read_text())["train"]
 alphabet = sorted(report["counts"].items(), key=lambda pair: -pair[1])     # most common first
 assert sum(n for _, n in alphabet) == report["characters"]                 # the counts and the total agree
-sample = next(story.strip() for story in stories(DATA / "valid.txt") if len(story) < 600)
 
 # ---- tokenizer and token ids ----
 tokenizer = Tokenizer.load(DATA / "vocab.json")
 train = np.memmap(DATA / "train.bin", dtype=np.uint16, mode="r")           # read through a memory map
 valid = np.memmap(DATA / "valid.bin", dtype=np.uint16, mode="r")
 checks = ["Once upon a time", 'She said, "Hello!"\nThen she ran.', "x = 2", "café", "The end.<|endoftext|>Once"]
+first = train[:4096]                                                       # more than enough to hold the first story
+story = tokenizer.decode(first[:int(np.argmax(first == 0))])               # everything before its end marker
+assert len(story) > EXAMPLE, "the first story is missing or shorter than the example"
 
 # ---- the model as it starts, before any training ----
 config = Config(vocab_size=tokenizer.vocab_size)
@@ -59,7 +62,7 @@ model = GPT(config, np.random.default_rng(SEED))
 embedding, unembedding = model.embedding, model.unembedding
 
 # ---- the start of the training text, pushed through the model one part at a time ----
-start = train[:24]                                                         # the same text the token ids part shows
+start = train[:EXAMPLE]                                                    # the example: the first tokens of the training text
 vectors = embedding.forward(start)                                         # (T, C): one row of the table per token
 logits = unembedding.forward(vectors)                                      # (T, V): for each token, a score per possible next token
 assert np.allclose(logits, model.forward(start[None])[0], atol=1e-7)       # the same numbers the model gives in one go
@@ -74,7 +77,8 @@ page = {
             ["stories dropped while cleaning", str(report["dropped"])],
         ],
         "alphabet": alphabet,
-        "sample": sample,
+        "start": story,                                                    # the first story of the training text
+        "example": EXAMPLE,                                                # its first tokens are the example the page follows
     },
     "tokenizer": {
         "code": link(Tokenizer),

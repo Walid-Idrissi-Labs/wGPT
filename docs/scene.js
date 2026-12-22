@@ -3,8 +3,8 @@
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const fig = document.getElementById("fig");
-const legend = document.getElementById("legend");
 const toggle = document.getElementById("toggle");
+const stage = document.querySelector(".stage");
 const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
 const BUILT = typeof DATA === "undefined" ? {} : DATA;   // the page still works without data.js
 
@@ -19,7 +19,9 @@ const sinA = Math.sin(rad(AZIMUTH)), cosA = Math.cos(rad(AZIMUTH));
 const sinE = Math.sin(rad(ELEVATION)), cosE = Math.cos(rad(ELEVATION));
 const sx = (x, y) => (x * sinA - y * cosA) * K;
 const sy = (x, y, z) => ((x * cosA + y * sinA) * sinE - z * cosE) * K;
-const pt = (x, y, z) => sx(x, y).toFixed(1) + "," + sy(x, y, z).toFixed(1);
+const at = (x, y, z) => [sx(x, y), sy(x, y, z)];
+const pt = (x, y, z) => at(x, y, z).map((n) => n.toFixed(1)).join(",");
+const VIEW = [cosA * cosE, sinA * cosE, sinE];   // the direction we look from, as a step in the world
 
 // ---- layout -----------------------------------------------------------------
 
@@ -28,15 +30,19 @@ const BACK = 0.8, FRONT = BACK + DEPTH;        // where the slices start and end
 const PLATE_DEPTH = FRONT + 2.8;               // room in front for the two paths that run back
 const MARGIN = 1.6;                            // plate sticking out past each end
 const GAP_CLOSED = 0.1, GAP_OPEN = 1.5;
+const ROOM = 1.1;                              // more gap after a slice whose face is to be seen whole, so the next slice does not hide it
 const thickness = LINE.reduce((sum, [, t]) => sum + t, 0);
 const lengthAt = (gap) => thickness + gap * (LINE.length - 1);
 const LENGTH = lengthAt(GAP_OPEN);             // the plate is as long as the opened pipeline
 
 // Where each slice starts and ends along the plate. open: 0 = pushed together, 1 = taken apart.
-function positions(open) {
+// room says, for each slice, how far the gap after it has widened: from 0 to 1.
+function positions(open, room) {
   const gap = GAP_CLOSED + (GAP_OPEN - GAP_CLOSED) * open;
+  const more = room.map((r) => r * ROOM * open);
+  const less = more.reduce((sum, m) => sum + m, 0) / (LINE.length - 1);   // taken back from every gap, so the pipeline keeps its length
   let x = (LENGTH - lengthAt(gap)) / 2;        // keep the machine centred on the plate
-  return LINE.map(([, t]) => { const x0 = x; x += t + gap; return [x0, x0 + t]; });
+  return LINE.map(([, t], i) => { const x0 = x; x += t + gap + more[i] - less; return [x0, x0 + t]; });
 }
 const middle = (pos, id) => { const [a, b] = pos[LINE.findIndex(([p]) => p === id)]; return (a + b) / 2; };
 
@@ -93,19 +99,49 @@ const RAIL = [FRONT + 1.6, FRONT + 1.9];
 track("backprop", RAIL, (pos) => middle(pos, "probabilities") - 0.6, (pos) => middle(pos, "embedding") + 0.7,
   (a, b) => [[b, RAIL[0]], [a, RAIL[0]], [a, RAIL[1]], [b, RAIL[1]]]);
 
+// Makes a slice of a built part a block of glass: what the part holds goes inside, and the edges of the glass over it.
+const lamps = [];                              // the lights at the ends of the strands, which run through the block when its part is chosen
+const dark = [];                               // the slices that have no light in them yet
+function fill(slice, id, thick, height) {
+  const [strands, ends] = ["strands", "ends"].map((name) => el("image", { class: name }, slice));
+  const edges = (...points) => "M" + points.map((p) => pt(...p)).join("L");
+  const near = [thick, FRONT, height], left = [0, FRONT, height], right = [thick, BACK, height], foot = [thick, FRONT, 0];
+  el("path", { class: "rim", d: edges(left, near, right) + edges(near, foot)
+    + edges(left, [0, FRONT, 0], foot, [thick, BACK, 0], right, [0, BACK, height], left) }, slice);
+  dark.push({ id, light() {
+    const inner = glass(HOLDS[id](BUILT[id]), thick, height);
+    for (const [image, canvas] of [[strands, inner.strands], [ends, inner.ends]]) {
+      for (const key in inner.place) image.setAttribute(key, inner.place[key]);
+      canvas.toBlob((blob) => image.setAttribute("href", URL.createObjectURL(blob)));
+    }
+    lamps.push({ id, ends, from: inner.from });
+  } });
+}
+// The light goes on in one block after another, once the page is up: all at once would keep a small machine busy for too long.
+function lightUp() {
+  const chosen = dark.findIndex(({ id }) => id === active?.id);            // the chosen part goes first
+  dark.splice(Math.max(chosen, 0), 1)[0]?.light();
+  if (dark.length) setTimeout(lightUp, 30);
+}
+
 // The slices standing on the plate, back to front so nearer ones cover farther ones.
 const placed = {};                             // how many slices of each part stand on the plate so far
-LINE.forEach(([id, , height], i) => {
+const pictured = [];                           // the slices with something inside that the next slice can hide
+LINE.forEach(([id, thick, height], i) => {
   placed[id] = (placed[id] || 0) + 1;
   // a part that appears several times can say that only its first sheets exist yet
-  const g = instance(id, BUILT[id] && placed[id] <= (BUILT[id].sheets ?? Infinity));
+  const built = BUILT[id] && placed[id] <= (BUILT[id].sheets ?? Infinity);
+  const g = instance(id, built);
   const bars = id === "probabilities" ? 7 : 1;                 // probabilities stand as a row of bars
   const y0 = id === "next" ? FRONT - 0.8 : BACK;               // the new token is a single tile
-  const boxes = Array.from({ length: bars }, () => makeBox(g));
-  redraw.push((pos) => {
-    const [x0, x1] = pos[i], step = (FRONT - y0) / bars, inset = bars > 1 ? 0.1 : 0;
-    boxes.forEach((box, b) => setBox(box, x0, x1, y0 + b * step + inset, y0 + (b + 1) * step - inset, 0, height));
-  });
+  const step = (FRONT - y0) / bars, inset = bars > 1 ? 0.1 : 0;
+  const slice = el("g", {}, g);                // drawn once, as if it stood at the start of the line. After that it only moves
+  for (let b = 0; b < bars; b++) setBox(makeBox(slice), 0, thick, y0 + b * step + inset, y0 + (b + 1) * step - inset, 0, height);
+  if (built && typeof HOLDS !== "undefined" && HOLDS[id]) {
+    fill(slice, id, thick, height);
+    if (i < LINE.length - 1) pictured.push(i);
+  }
+  redraw.push((pos) => slice.setAttribute("transform", "translate(" + pt(pos[i][0], 0, 0) + ")"));
 });
 
 // A block standing on the far path, level with one of the slices.
@@ -119,41 +155,112 @@ function stand(id, level, half, height) {
 stand("optimizer", "embedding", 0.7, 1.0);
 stand("loss", "probabilities", 0.6, 1.3);
 
-const draw = (open) => redraw.forEach((piece) => piece(positions(open)));
+// ---- camera: which part of the drawing is on screen ---------------------------
 
-// Fit the view to the plate and the tallest slice.
-{
-  const tallest = Math.max(...LINE.map(([, , h]) => h));
-  const xs = [], ys = [];
-  for (const x of [-MARGIN, LENGTH + MARGIN]) for (const y of [0, PLATE_DEPTH]) for (const z of [-0.35, tallest]) {
-    xs.push(sx(x, y)); ys.push(sy(x, y, z));
-  }
-  const pad = 24, left = Math.min(...xs) - pad, top = Math.min(...ys) - pad;
-  fig.setAttribute("viewBox", [left, top, Math.max(...xs) + pad - left, Math.max(...ys) + pad - top].map(Math.round).join(" "));
+const CLOSE = 2.2;                             // how many times nearer the camera comes for a chosen part
+const narrow = matchMedia("(max-width: 820px)");   // there the drawing keeps its size and scrolls sideways instead, see centre()
+
+// The eight corners of a box in the world.
+const corners = (x0, x1, y0, y1, z0, z1) => [x0, x1].flatMap((x) => [y0, y1].flatMap((y) => [z0, z1].map((z) => [x, y, z])));
+// The smallest window on the drawing that holds these points, with some air round them: [left, top, width, height].
+function around(points, air) {
+  const xs = points.map(([x, y]) => sx(x, y)), ys = points.map((p) => sy(...p));
+  const left = Math.min(...xs) - air, top = Math.min(...ys) - air;
+  return [left, top, Math.max(...xs) + air - left, Math.max(...ys) + air - top];
+}
+const WHOLE = around(corners(-MARGIN, LENGTH + MARGIN, 0, PLATE_DEPTH, -0.35, Math.max(...LINE.map(([, , h]) => h))), 24);
+
+// The window the camera should show: the whole plate, or the chosen part from near, as it will stand once nothing moves.
+function aim() {
+  if (narrow.matches) return WHOLE;
+  const shape = stage.clientWidth / stage.clientHeight;
+  // the same middle, in the shape of the stage, and at least this wide
+  const grow = ([left, top, w, h], least) => {
+    const wide = Math.max(w, h * shape, least);
+    return [left + (w - wide) / 2, top + (h - wide / shape) / 2, wide, wide / shape];
+  };
+  const whole = grow(WHOLE, 0);
+  const spots = LINE.map((slice, i) => i).filter((i) => active && LINE[i][0] === active.id);
+  if (!spots.length) return whole;             // nothing is chosen, or the part is not a block on the line
+  const pos = positions(target, roomy);
+  const seen = spots.filter((i) => pictured.includes(i));                    // its built slices, when it has some
+  const points = (seen.length ? seen : spots).flatMap((i) => corners(...pos[i], BACK, FRONT, 0, LINE[i][2]));
+  const box = grow(around(points, 70), whole[2] / CLOSE);
+  if (box[2] >= whole[2]) return whole;
+  // not past the edges of the whole view: at the ends of the plate the part is off the middle, with no empty space beside it
+  box[0] = Math.min(Math.max(box[0], whole[0]), whole[0] + whole[2] - box[2]);
+  box[1] = Math.min(Math.max(box[1], whole[1]), whole[1] + whole[3] - box[3]);
+  return box;
 }
 
-// ---- opening and closing ----------------------------------------------------
+// ---- moving: opening and closing, the gaps, the camera -------------------------
 
+let active = null;                             // the chosen part, or null for the whole pipeline
 let open = 0, target = 0, frame = 0;
-function tick() {
-  open += (target - open) * 0.16;
-  if (Math.abs(target - open) < 0.002) open = target;
-  draw(open);
-  frame = open === target ? 0 : requestAnimationFrame(tick);
+const room = LINE.map(() => 0);                // how far the gap after each slice has widened so far, from 0 to 1
+let roomy = room.slice();                      // how far it should be: 1 after the faces that are to be seen whole
+let aimed = aim();                             // the window the camera is going to
+const camera = aimed.slice();                  // the window on screen now
+
+const BEAM = 900;                              // ms the light takes to run through the chosen block
+let beam = 1;                                  // how far it has come: 0 where it enters, 1 at the face
+
+function draw() {
+  const pos = positions(open, room);
+  redraw.forEach((piece) => piece(pos));
+  for (const { id, ends, from } of lamps) {
+    const left = id === active?.id ? (1 - beam) ** 2 : 0;                  // the way it still has to go: it slows down towards the face
+    ends.setAttribute("transform", "translate(" + from.map((n) => (n * left).toFixed(1)).join(",") + ")");
+    ends.style.opacity = left ? Math.min(1, beam * 5) : "";
+  }
+  fig.setAttribute("viewBox", camera.map((n) => n.toFixed(1)).join(" "));
+}
+
+const GLIDE = 110;                             // ms in which a move covers about two thirds of what is left of it
+let then = 0;                                  // when the last frame was drawn
+const near = (now, want, share, small = 0.002) => Math.abs(want - now) < small ? want : now + (want - now) * share;
+function tick(time) {
+  // the share of the way left that this frame covers: by the clock, so a fast screen does not make a fast move
+  const share = 1 - Math.exp(-Math.max(0, Math.min(time - then, 50)) / GLIDE);
+  beam = Math.min(1, beam + Math.max(0, Math.min(time - then, 50)) / BEAM);
+  then = time;
+  open = near(open, target, share);
+  room.forEach((now, i) => { room[i] = near(now, roomy[i], share); });
+  camera.forEach((now, i) => { camera[i] = near(now, aimed[i], share, 0.2); });
+  draw();
+  const there = beam === 1 && open === target && room.every((now, i) => now === roomy[i]) && camera.every((now, i) => now === aimed[i]);
+  frame = there ? 0 : requestAnimationFrame(tick);
+  stage.classList.toggle("is-moving", !there);   // the stylesheet keeps its costly effects for when nothing moves
+  if (there) centre();                         // on a narrow screen, once the parts have stopped moving
+}
+// Starts the move towards what is wanted, or jumps there when the visitor asked for no motion.
+function run() {
+  aimed = aim();
+  stage.classList.toggle("is-near", aimed[2] < WHOLE[2] - 1 || aimed[3] < WHOLE[3] - 1);   // the drawing runs past the edges of its box
+  if (narrow.matches) aimed.forEach((want, i) => { camera[i] = want; });   // no camera there, and the drawing's height follows its window
+  if (!still) {
+    if (!frame) { then = performance.now(); frame = requestAnimationFrame(tick); stage.classList.add("is-moving"); }
+    return;
+  }
+  beam = 1;
+  open = target;
+  roomy.forEach((want, i) => { room[i] = want; });
+  aimed.forEach((want, i) => { camera[i] = want; });
+  draw();
 }
 function setOpen(want) {
   target = want ? 1 : 0;
   toggle.textContent = want ? "Close it up" : "Take it apart";
-  if (still) { open = target; draw(open); } else if (!frame) frame = requestAnimationFrame(tick);
+  run();
 }
 toggle.addEventListener("click", () => setOpen(target === 0));
+addEventListener("resize", run);               // the stage has a new shape, so the camera needs a new window
 
 // ---- hover, selection, panel ------------------------------------------------
 
 const number = (part) => String(PARTS.indexOf(part) + 1).padStart(2, "0");
 const find = (id) => PARTS.find((p) => p.id === id);
-const pieces = () => [...fig.querySelectorAll(".inst"), ...legend.children];
-let active = null;
+const pieces = () => fig.querySelectorAll(".inst");
 
 function say(part) {                           // the one-line readout under the figure
   document.getElementById("readout").textContent = part ? number(part) + "  " + part.name + " · " + part.line : "";
@@ -164,20 +271,39 @@ function hover(id) {
   say(find(id) || active);
 }
 
+// On a narrow screen the drawing is wider than its box. This brings the chosen part to the middle of the box.
+function centre() {
+  const piece = fig.querySelector(".inst.is-active");
+  if (!piece) return;
+  const a = piece.getBoundingClientRect(), b = stage.getBoundingClientRect();
+  stage.scrollBy({ left: a.left + a.width / 2 - b.left - b.width / 2, behavior: still ? "auto" : "smooth" });
+}
+
+// What is shown for a part comes in piece by piece, each a little after the one before.
+function arrive(panel, view) {
+  if (still) return;
+  [...panel.children, ...view.children].filter((node) => node !== view).forEach((node, i) => node.animate(
+    [{ opacity: 0, transform: "translateY(12px)" }, { opacity: 1, transform: "none" }],
+    { duration: 380, delay: Math.min(i, 12) * 40, easing: "cubic-bezier(0.2, 0.7, 0.2, 1)", fill: "backwards" }));
+}
+
 function select(id) {
+  const before = active;
   active = find(id) || null;
+  if (active !== before) beam = 0;             // light sets out through the part that was just chosen
   fig.classList.toggle("has-active", !!active);
   for (const node of pieces()) node.classList.toggle("is-active", !!active && node.dataset.part === active.id);
-  for (const button of legend.children) button.setAttribute("aria-pressed", button.dataset.part === active?.id);
+  wheel.go(ENTRIES.indexOf(active));
   history.replaceState(null, "", "#" + (active ? active.id : ""));   // only the #part changes, so it works from file:// too
 
-  const built = PARTS.filter((p) => BUILT[p.id]).length;
-  document.getElementById("progress").textContent = built + " of " + PARTS.length + " parts built";
   document.getElementById("panel-kind").textContent = active ? number(active) + " · " + active.kind : "overview";
   document.getElementById("panel-name").textContent = active ? active.name : "The pipeline";
   document.getElementById("panel-about").textContent = active ? active.about
-    : "Each block is one part of the model, in the order the text passes through it. Brighter blocks are built and show real numbers; the rest are outlines of what is coming. Pick any part to see what it does.";
+    : "Each block is one part of the model, in the order the text passes through it. A built part is a block of glass, and the light inside it is what it really holds: words, tokens or numbers (a sample, when there are thousands). The dark ones are still to come. Pick any part to see what it does.";
   const data = active && BUILT[active.id];
+  const flowBox = document.getElementById("panel-flow");       // what comes into the part and what goes out
+  flowBox.replaceChildren();
+  if (data && typeof flow === "function") flow(active, flowBox);
   const status = document.getElementById("panel-status");
   status.textContent = !active ? "" : data ? "Built" : "Not built yet";
   status.classList.toggle("is-built", !!data);
@@ -199,27 +325,26 @@ function select(id) {
   const view = document.getElementById("panel-view");
   view.replaceChildren();
   if (data && typeof VIEWS !== "undefined" && VIEWS[active.id]) VIEWS[active.id](data, view);
+  arrive(document.getElementById("panel"), view);
 
   say(active);
-  if (active) setOpen(true);
+  // the faces to be seen whole: the chosen part's, and for an operation also what it reads and what it writes
+  const whole = active ? [active.id, active.takes, active.gives] : [];
+  roomy = LINE.map(([part], i) => pictured.includes(i) && whole.includes(part) ? 1 : 0);
+  if (active) setOpen(true); else run();
+  if (active !== before) scrollTo({ top: 0, behavior: still ? "auto" : "smooth" });   // a new part is read from its start
+  centre();
 }
 
-for (const part of PARTS) {
-  const button = document.createElement("button");
-  button.type = "button";
-  button.dataset.part = part.id;
-  button.classList.toggle("is-built", !!BUILT[part.id]);
-  const n = document.createElement("span");
-  n.className = "n";
-  n.textContent = number(part);
-  button.append(n, part.name);
-  button.addEventListener("click", () => select(part === active ? null : part.id));
-  button.addEventListener("pointerenter", () => hover(part.id));
-  button.addEventListener("pointerleave", () => hover(null));
-  button.addEventListener("focus", () => hover(part.id));
-  button.addEventListener("blur", () => hover(null));
-  legend.appendChild(button);
-}
+const ENTRIES = [null, ...PARTS];              // what each name on the wheel stands for; the first is the whole pipeline
+const wheel = makeWheel(document.getElementById("wheel"), ["the pipeline", ...PARTS.map((p) => p.name)],
+  (i) => { if (ENTRIES[i] !== active) select(ENTRIES[i]?.id); }, document.querySelector(".side"));
+wheel.items.forEach((item, i) => item.classList.toggle("is-built", i > 0 && !!BUILT[ENTRIES[i].id]));
+
+document.getElementById("home").addEventListener("click", (e) => {
+  e.preventDefault();
+  select(null);
+});
 
 fig.addEventListener("pointerover", (e) => hover(e.target.closest(".inst")?.dataset.part));
 fig.addEventListener("pointerleave", () => hover(null));
@@ -234,12 +359,12 @@ document.addEventListener("keydown", (e) => {
   const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
   if (!step) return;
   e.preventDefault();
-  const i = PARTS.indexOf(active), n = PARTS.length;
-  select(PARTS[i < 0 ? (step > 0 ? 0 : n - 1) : (i + step + n) % n].id);
+  wheel.go(wheel.index() + step);
 });
 
 // ---- start ------------------------------------------------------------------
 
-draw(0);
+draw();
 select(location.hash.slice(1));                // a link can point straight at a part
 setOpen(true);
+lightUp();
