@@ -105,6 +105,30 @@ const tablePicture = (rows, cols, colour, value) => {
   return canvas.toDataURL();
 };
 
+// a probability as text, and as a colour. The square root lets the small ones show: 1% is still a tenth of the full colour
+const percent = (p) => (p > 0 && p < 0.00005 ? "<0.01%" : (p * 100).toFixed(2) + "%");
+const chanceColour = (p) => colourScale(1)(Math.sqrt(p));
+
+// The same steps as the Python softmax: the highest score moved to 0 and all divided by the temperature, e to that, divided by the total.
+const softmax = (scores, temperature) => {
+  const highest = Math.max(...scores);
+  const moved = scores.map((s) => (s - highest) / temperature);
+  const powers = moved.map(Math.exp);
+  const total = powers.reduce((a, b) => a + b, 0);
+  return { moved, powers, total, chances: powers.map((p) => p / total) };
+};
+
+// the line that says whether the page's own copy of a Python function gives the same answers
+const verdict = (name, checks, agrees) => {
+  const n = checks.length, wrong = checks.filter((check) => !agrees(check)).length;
+  console.assert(!wrong, name + " differs from Python");
+  const p = document.createElement("p");
+  p.className = wrong ? "count is-bad" : "count";
+  p.textContent = wrong ? "Differs from the Python " + name + " on " + wrong + " of " + n + " test cases."
+    : "Matches the Python " + name + " on all " + n + " test cases.";
+  return p;
+};
+
 // a grid of coloured cells as one SVG; value(r, c) is the number shown in each cell
 const heatGrid = (rows, cols, px, py, gutter, colour, value) => {
   const W = gutter + cols * px, H = rows * py;
@@ -114,9 +138,9 @@ const heatGrid = (rows, cols, px, py, gutter, colour, value) => {
     // A big table is one picture, with the lines between the cells drawn over it.
     // One element for each of thousands of cells makes a part slow to open on a small machine.
     const image = svgNode("image", { x: gutter, width: cols * px, height: H, preserveAspectRatio: "none" });
-    let lines = "";
-    for (let c = 1; c <= cols; c++) lines += "M" + (gutter + c * px - 0.5) + " 0V" + H;
-    for (let r = 1; r <= rows; r++) lines += "M" + gutter + " " + (r * py - 0.5) + "H" + W;
+    let lines = "";                              // none where the cells are so thin that the lines would cover them
+    for (let c = 1; px > 2 && c <= cols; c++) lines += "M" + (gutter + c * px - 0.5) + " 0V" + H;
+    for (let r = 1; py > 2 && r <= rows; r++) lines += "M" + gutter + " " + (r * py - 0.5) + "H" + W;
     svg.append(image, svgNode("path", { class: "gaps", d: lines }));
     paint = () => image.setAttribute("href", tablePicture(rows, cols, colour, value));
   } else {
@@ -173,7 +197,7 @@ const scaleLegend = (scale) => {
   return box;
 };
 
-// the line that names the number under the pointer
+// the line that names the number under the pointer. A value that is text already is shown as it is
 const cellReadout = (idle = "Point at a cell to read its number.", digits = 3) => {
   const node = document.createElement("p");
   node.className = "cell-readout";
@@ -181,14 +205,14 @@ const cellReadout = (idle = "Point at a cell to read its number.", digits = 3) =
   const clear = () => { node.textContent = idle; };
   const show = (value, text, shown = digits) => {
     const b = document.createElement("b");
-    b.textContent = signed(value, shown);
+    b.textContent = typeof value === "string" ? value : signed(value, shown);
     node.replaceChildren(b, text);
   };
   clear();
   return { node, show, clear };
 };
 
-// the folded list of every number in a vector
+// the folded list of every number in a vector. Again, text stays as it is
 const numberList = (noun = "numbers", digits = 3) => {
   const node = document.createElement("details");
   node.className = "numbers";
@@ -199,7 +223,7 @@ const numberList = (noun = "numbers", digits = 3) => {
     summary.textContent = "Show the " + values.length + " " + noun;
     list.replaceChildren(...values.map((v, i) => {
       const li = document.createElement("li");
-      li.textContent = (labels ? labels[i] + " " : "") + signed(v, digits);
+      li.textContent = (labels ? labels[i] + " " : "") + (typeof v === "string" ? v : signed(v, digits));
       return li;
     }));
   };
@@ -239,23 +263,22 @@ const tokenRow = (ids, onPick) => {
     b.className = ids[i] === ids[t] ? (i === t ? "is-same is-picked" : "is-same") : "";
     b.setAttribute("aria-pressed", i === t);
   });
-  // the first token that comes back later in the text, else the first token
-  const start = Math.max(ids.findIndex((id) => ids.indexOf(id) !== ids.lastIndexOf(id)), 0);
-  return { node, mark, start };
+  return { node, mark };
 };
 
-// thin vertical bars on a common zero line, between lo and hi
-const barChart = (count, lo, hi, format) => {
+// Thin vertical bars on a common zero line, between lo and hi. draw() can also move hi. A dashed line can mark one value.
+const barChart = (count, lo, hi, format, marked) => {
   const GUTTER = 44, PX = 6, TOP = 16, PLOT = 140;
   const W = GUTTER + count * PX, H = TOP + PLOT + 6;
   const y = (v) => TOP + (hi - v) / (hi - lo) * PLOT;
   const svg = svgNode("svg", { class: "bars", viewBox: "0 0 " + W + " " + H, role: "img" });
-  for (const v of lo < 0 ? [hi, 0, lo] : [hi, 0]) {
+  const [highest] = (lo < 0 ? [hi, 0, lo] : [hi, 0]).map((v) => {
     const text = svgNode("text", { class: "tick", x: GUTTER - 6, y: y(v) });
     text.textContent = v === 0 ? "0" : format(v);
     const line = svgNode("line", { class: v === 0 ? "tick-line is-zero" : "tick-line", x1: GUTTER, x2: W, y1: y(v), y2: y(v) });
     svg.append(line, text);
-  }
+    return text;
+  });
   const bars = [];
   for (let i = 0; i < count; i++) {
     const bar = svgNode("rect", { class: "bar", x: GUTTER + i * PX + 1, width: PX - 2 });
@@ -264,10 +287,14 @@ const barChart = (count, lo, hi, format) => {
   }
   const outline = svgNode("rect", { class: "hover-cell", x: 0, y: TOP, width: PX, height: PLOT, visibility: "hidden" });
   const tag = svgNode("text", { class: "bar-label", visibility: "hidden" });
-  svg.append(outline, tag);
+  const dashes = marked === undefined ? null : svgNode("line", { class: "tick-line is-mark", x1: GUTTER, x2: W });
+  svg.append(...(dashes ? [dashes] : []), outline, tag);
   let shown = [];
-  const draw = (values) => {
+  const draw = (values, top = hi) => {
     shown = values;
+    hi = top;
+    highest.textContent = format(hi);
+    for (const end of dashes ? ["y1", "y2"] : []) dashes.setAttribute(end, y(marked));
     bars.forEach((bar, i) => {
       const v = values[i];
       bar.setAttribute("y", Math.min(y(0), y(v)));
@@ -295,15 +322,27 @@ const barChart = (count, lo, hi, format) => {
   return { svg, draw, indexAt, frame, label };
 };
 
+// the bar chart for probabilities. Its top is a round number just above the highest bar, so tiny ones can be seen too
+const chanceChart = (count, marked) => barChart(count, 0, 1, (v) => Math.round(v * 100) + "%", marked);
+const roundTop = (highest) => [0.02, 0.05, 0.1, 0.2, 0.5].find((top) => highest <= top) ?? 1;
+
 // the ids of the example this page follows through every part
 const exampleIds = () => DATA.ids.sample.slice(0, DATA.text.example).map((pair) => pair[1]);
 
-let chosen = -1;                                 // which token of the example the visitor last picked, the same in every view
+// which token of the example the visitor last picked, the same in every view. At first it is one that comes back later in the example
+let chosen = typeof DATA === "undefined" ? 0 : Math.max(exampleIds().findIndex((id, t, ids) => ids.lastIndexOf(id) > t), 0);
+const choose = (t) => {
+  if (t === chosen) return;
+  chosen = t;
+  relight("probabilities");                      // its block shows the likeliest tokens after the picked one
+};
+let temperature = 1;                             // where the visitor left the slider of softmax. Everything after softmax follows it
+const probabilities = () => DATA.logits.table.map((scores) => softmax(scores, temperature).chances);      // (T, V), like the scores
 
 // a heat map of a whole data part: one column per token of the example, too small to read
-const chipGrid = (data, rowHeight, prefix, unit) => {
-  const T = data.table.length, C = data.table[0].length;
-  const grid = heatGrid(C, T, 12, rowHeight, 0, colourScale(data.scale), (r, c) => data.table[c][r]);
+const chipGrid = (table, rowHeight, prefix, unit, colour) => {
+  const T = table.length, C = table[0].length;
+  const grid = heatGrid(C, T, 12, rowHeight, 0, colour, (r, c) => table[c][r]);
   grid.svg.classList.add("chip");
   grid.svg.setAttribute("aria-label", prefix + T + " columns of " + C + " " + unit + ".");
   return grid.svg;
@@ -323,8 +362,9 @@ const CHIP = {
     row.append(...exampleIds().map((id) => tokenTile(DATA.tokenizer.tokens[id], id)));
     return row;
   },
-  vectors: () => chipGrid(DATA.vectors, 2, "The vectors of the example: ", "numbers"),
-  logits: () => chipGrid(DATA.logits, 1.5, "The scores for the example: ", "scores"),
+  vectors: () => chipGrid(DATA.vectors.table, 2, "The vectors of the example: ", "numbers", colourScale(DATA.vectors.scale)),
+  logits: () => chipGrid(DATA.logits.table, 1.5, "The scores for the example: ", "scores", colourScale(DATA.logits.scale)),
+  probabilities: () => chipGrid(probabilities(), 1.5, "The probabilities for the example: ", "probabilities", chanceColour),
 };
 
 // a part's name as a button that shows that part
@@ -366,6 +406,55 @@ const flow = (part, box) => {
     });
     box.append(heading("Read by: ", ...nodes));
   }
+};
+
+// What the scores and the probabilities have in common: for each token of the example one number per token that could follow.
+const barsPerToken = (table, box, { chart, top, one, many, write, about, notes }) => {
+  const ids = DATA.logits.tokens, T = ids.length;
+  const row = tokenRow(ids, (t) => { choose(t); update(); });
+  const readout = cellReadout("Point at a bar to read its " + one + ".");
+  chart.svg.addEventListener("pointermove", (e) => {
+    const j = chart.indexAt(e);
+    if (j === null) { chart.frame(); return readout.clear(); }
+    chart.frame(j);
+    readout.show(write(table[chosen][j]), " is the " + one + " of " + tokenName(j) + " after " + tokenName(ids[chosen]));
+  });
+  chart.svg.addEventListener("pointerleave", () => { chart.frame(); readout.clear(); });
+
+  const five = document.createElement("ol");       // the five best tokens
+  five.className = "top5";
+  const line = note("");                           // says what the picked token leads to
+  const numbers = numberList(many);
+
+  const update = () => {
+    const values = table[chosen], name = tokenName(ids[chosen]);
+    const order = values.map((_, j) => j).sort((a, b) => values[b] - values[a]).slice(0, 5);
+    const best = order[0];
+    row.mark(chosen);
+    chart.draw(values, top);
+    chart.label(best, glyph(best));
+    chart.svg.setAttribute("aria-label", "The " + many + " after " + name + ", one bar per token that could follow. The highest is " + tokenName(best) + ".");
+    five.replaceChildren(...order.map((j) => {
+      const li = document.createElement("li");
+      const b = document.createElement("b");
+      const meter = document.createElement("span");
+      const value = document.createElement("i");
+      b.textContent = glyph(j);
+      meter.className = "meter";
+      meter.style.width = Math.max(0, values[j] / values[best] * 100) + "%";
+      value.textContent = write(values[j]);
+      li.append(b, meter, value);
+      return li;
+    }));
+    line.textContent = "After " + name + " (token " + (chosen + 1) + " of " + T + "), the highest " + one + " goes to " + tokenName(best) + ": " + write(values[best]) + "." +
+      (ids.indexOf(ids[chosen]) !== ids.lastIndexOf(ids[chosen]) ? " Every " + name + " in the text gets these same " + many + ": the model looks at one token at a time." : "");
+    numbers.fill(values.map(write), values.map((_, j) => glyph(j)));
+    readout.clear();
+  };
+
+  box.append(caption("The start of the training text. Pick the token that goes in."), row.node,
+    caption(about), chart.svg, readout.node, caption("The five highest"), five, ...notes.map(note), line, numbers.node);
+  update();
 };
 
 const VIEWS = {
@@ -418,20 +507,7 @@ const VIEWS = {
     show();
     box.append(caption("Try it: type something"), field, row, count);
 
-    let wrong = 0;
-    for (const [text, want] of data.checks) {
-      const got = encode(text, tokens);
-      const same = got.length === want.length && got.every((id, i) => id === want[i]);
-      console.assert(same, "tokenizer differs from Python on: " + text);
-      if (!same) wrong++;
-    }
-    const verdict = document.createElement("p");
-    verdict.className = wrong ? "count is-bad" : "count";
-    const n = data.checks.length;
-    verdict.textContent = wrong
-      ? "Differs from the Python tokenizer on " + wrong + " of " + n + " test cases."
-      : "Matches the Python tokenizer on all " + n + " test cases.";
-    box.append(verdict);
+    box.append(verdict("tokenizer", data.checks, ([text, want]) => String(encode(text, tokens)) === String(want)));
   },
 
   ids(data, box) {
@@ -494,7 +570,7 @@ const VIEWS = {
     // t is the token of the example to mark: the first place the id occurs, or none
     const pick = (id, t = ids.indexOf(id)) => {
       picked = id;
-      if (t >= 0) chosen = t;
+      if (t >= 0) choose(t);
       row.mark(t);
       picker.value = id;
       pickRow(id, 0, 1, cols);
@@ -531,8 +607,7 @@ const VIEWS = {
       big.svg, scaleLegend(data.scale), readout.node,
       note("These numbers are random for now. Training will change them."),
       caption("Its row, pulled out"), strip.svg, line, numbers.node);
-    const t0 = chosen >= 0 ? chosen : row.start;
-    pick(ids[t0], t0);
+    pick(ids[chosen], chosen);
   },
 
   vectors(data, box) {
@@ -569,7 +644,7 @@ const VIEWS = {
     const numbers = numberList();
 
     const pick = (t) => {
-      chosen = t;
+      choose(t);
       pickCol(0, t, C, 1);
       row.mark(t);
       const n = ids.filter((id) => id === ids[t]).length;
@@ -582,7 +657,7 @@ const VIEWS = {
       scaleLegend(data.scale), readout.node,
       note("Each column is one token's row from the embedding table, with its " + C + " numbers running down."),
       note("These numbers are random for now. Training will change them."), line, numbers.node);
-    pick(chosen >= 0 ? chosen : row.start);
+    pick(chosen);
   },
 
   unembedding(data, box) {
@@ -597,12 +672,11 @@ const VIEWS = {
     let productMax = 1;                              // the largest absolute product of the pair on show
 
     const row = tokenRow(ids, (t) => {
-      chosen = t;
+      choose(t);
       scored = best(t);
       update();
       readout.clear();
     });
-    if (chosen < 0) chosen = row.start;
     const picker = tokenPicker((id) => {
       scored = id;
       update();
@@ -716,63 +790,115 @@ const VIEWS = {
   },
 
   logits(data, box) {
-    const ids = data.tokens, table = data.table;
-    const T = ids.length, V = table[0].length;
+    const V = data.table[0].length;
+    barsPerToken(data.table, box, {
+      chart: barChart(V, -data.scale, data.scale, (v) => signed(v, 3)), top: data.scale,
+      one: "score", many: "scores", write: (v) => signed(v, 4),
+      about: "The " + V + " scores that come out, one per token that could follow.",
+      notes: ["Each bar is one token that could come next, in the order of the ids. A higher score means the model finds it more likely.",
+        "These scores come from random weights for now. Training will change them."],
+    });
+  },
 
-    const row = tokenRow(ids, (t) => pick(t));
-    const chart = barChart(V, -data.scale, data.scale, (v) => signed(v, 3));
-    const readout = cellReadout("Point at a bar to read its score.", 4);
-    let picked = 0;
+  softmax(data, box) {
+    const { table: scores, tokens: ids, scale } = DATA.logits;
+    const V = scores[0].length, FOLLOWED = 5;        // how many tokens the table takes through the steps
 
+    const row = tokenRow(ids, (t) => { choose(t); update(); });
+
+    // the slider moves in powers of ten, so that the tiny temperatures get as much room as the large ones
+    const slider = document.createElement("input");
+    slider.type = "range";
+    slider.min = -3;
+    slider.max = 0.3;
+    slider.step = 0.01;
+    slider.value = Math.log10(temperature);
+    slider.setAttribute("aria-label", "Temperature");
+    const reading = document.createElement("b");
+    const ends = document.createElement("div");
+    ends.className = "range-ends";
+    for (const text of ["plays it safe", "adventurous"]) {
+      const span = document.createElement("span");
+      span.textContent = text;
+      ends.appendChild(span);
+    }
+    slider.addEventListener("input", () => {
+      temperature = Number((10 ** slider.value).toPrecision(2));
+      update();
+    });
+    slider.addEventListener("change", () => {                             // the rest of the page follows once the slider is let go
+      document.querySelector("#panel-flow .chip:last-child").replaceWith(CHIP.probabilities());
+      relight("softmax", "probabilities");
+    });
+
+    // the scores as a strip, each one over the bar it turns into
+    const strip = heatGrid(1, V, 6, 14, 44, colourScale(scale), (r, c) => scores[chosen][c]);
+    strip.svg.classList.add("strip");
+    strip.svg.setAttribute("aria-label", "The " + V + " scores of the picked token, as colours.");
+    const chart = chanceChart(V);
+    const readout = cellReadout("Point at a bar to read its probability.");
+    let chances = [];
     chart.svg.addEventListener("pointermove", (e) => {
       const j = chart.indexAt(e);
       if (j === null) { chart.frame(); return readout.clear(); }
       chart.frame(j);
-      readout.show(table[picked][j], " is the score for " + tokenName(j) + " after " + tokenName(ids[picked]));
+      readout.show(percent(chances[j]), " is the probability of " + tokenName(j) + ". Its score is " + signed(scores[chosen][j], 4));
     });
     chart.svg.addEventListener("pointerleave", () => { chart.frame(); readout.clear(); });
 
-    const top = document.createElement("ol");        // the five best tokens of the picked row
-    top.className = "top5";
-    const line = note("");                           // says what the picked token leads to
-    const numbers = numberList("scores", 4);
+    const steps = document.createElement("table");
+    steps.className = "steps";
+    const cells = (tag, texts) => texts.reduce((tr, text) => {
+      tr.appendChild(document.createElement(tag)).textContent = text;
+      return tr;
+    }, document.createElement("tr"));
+    steps.createTHead().append(cells("th", ["token", "score", "highest to 0, ÷ temperature", "e to that", "÷ total"]));
+    const body = steps.createTBody();
+    const line = note("");
 
-    const pick = (t) => {
-      picked = t;
-      chosen = t;
-      const scores = table[t];
-      const order = scores.map((_, j) => j).sort((a, b) => scores[b] - scores[a]).slice(0, 5);
-      const best = order[0];
-      row.mark(t);
-      chart.draw(scores);
+    const update = () => {
+      const result = softmax(scores[chosen], temperature);
+      chances = result.chances;
+      const order = chances.map((_, j) => j).sort((a, b) => scores[chosen][b] - scores[chosen][a]);
+      const best = order[0], rest = order.slice(FOLLOWED);
+      const sum = (values) => rest.reduce((a, j) => a + values[j], 0);
+      row.mark(chosen);
+      reading.textContent = temperature;
+      slider.setAttribute("aria-valuetext", temperature);
+      strip.paint();
+      chart.draw(chances, roundTop(chances[best]));
       chart.label(best, glyph(best));
-      chart.svg.setAttribute("aria-label", "The " + V + " scores after " + tokenName(ids[t]) +
-        ", one bar per token that could follow. The highest is " + tokenName(best) + ".");
-      top.replaceChildren(...order.map((j) => {
-        const li = document.createElement("li");
-        const b = document.createElement("b");
-        const meter = document.createElement("span");
-        const value = document.createElement("i");
-        b.textContent = glyph(j);
-        meter.className = "meter";
-        meter.style.width = (scores[j] > 0 ? scores[j] / scores[best] * 100 : 0) + "%";
-        value.textContent = signed(scores[j], 4);
-        li.append(b, meter, value);
-        return li;
-      }));
-      const n = ids.filter((id) => id === ids[t]).length;
-      line.textContent = "After " + tokenName(ids[t]) + " (token " + (t + 1) + " of " + T + "), the highest score goes to " +
-        tokenName(best) + ": " + signed(scores[best], 4) + "." +
-        (n > 1 ? " Every " + tokenName(ids[t]) + " in the text gets these same scores: the model looks at one token at a time." : "");
-      numbers.fill(scores, scores.map((_, j) => glyph(j)));
+      chart.svg.setAttribute("aria-label", "The " + V + " probabilities at temperature " + temperature + ". The highest is " + tokenName(best) + " with " + percent(chances[best]) + ".");
+      body.replaceChildren(
+        ...order.slice(0, FOLLOWED).map((j) => cells("td", [glyph(j), signed(scores[chosen][j], 4),
+          signed(result.moved[j], temperature < 0.05 ? 2 : 4), result.powers[j].toFixed(3), percent(chances[j])])),
+        cells("td", [rest.length + " more", "", "", sum(result.powers).toFixed(3), percent(sum(chances))]),
+        cells("td", ["all " + V, "", "", result.total.toFixed(3), "100%"]));
+      line.textContent = "At temperature " + temperature + ", " + tokenName(best) + " gets " + percent(chances[best]) + " after " + tokenName(ids[chosen]) +
+        ". If all " + V + " were equal, each would get " + percent(1 / V) + ".";
       readout.clear();
     };
 
-    box.append(caption("The start of the training text. Pick the token that goes in."), row.node,
-      caption("The " + V + " scores that come out, one per token that could follow."), chart.svg, readout.node,
-      caption("The five highest"), top,
-      note("Each bar is one token that could come next, in the order of the ids. A higher score means the model finds it more likely."),
-      note("These scores come from random weights for now. Training will change them."), line, numbers.node);
-    pick(chosen >= 0 ? chosen : row.start);
+    box.append(caption("Pick the token that goes in"), row.node,
+      heading("Temperature: ", reading), slider, ends,
+      caption("The " + V + " scores go in"), strip.svg, caption("and " + V + " probabilities come out"), chart.svg, readout.node, line,
+      caption("Step by step, for the five highest scores"), steps,
+      note("A lower temperature stretches the differences between the scores, so the highest takes more and more. The order never changes."),
+      note("The scores come from random weights for now, so at temperature 1 every token gets about the same. Training will change that."),
+      verdict("softmax", data.checks, ([t, warmth, want]) => softmax(scores[t], warmth).chances.every((p, j) => Math.abs(p - want[j]) < 1e-6)));
+    update();
+  },
+
+  probabilities(data, box) {
+    const table = probabilities(), V = table[0].length;
+    if (temperature !== 1) box.append(heading("At temperature " + temperature + ", set in ", partLink("softmax")));
+    barsPerToken(table, box, {
+      chart: chanceChart(V, 1 / V), top: roundTop(Math.max(...table.flat())),
+      one: "probability", many: "probabilities", write: percent,
+      about: "The " + V + " probabilities, one per token that could follow. Together they make 100%.",
+      notes: ["The dashed line is one in " + V + ", what every token would get if the model had no idea.",
+        "The five bars of glass above are these five, the likeliest in front. The fullest one is the highest of them, not 100%.",
+        "This all comes from random weights for now" + (temperature === 1 ? ", so everything is about equally likely" : "") + ". Training will change that."],
+    });
   },
 };

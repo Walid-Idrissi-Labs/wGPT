@@ -96,32 +96,51 @@ track("next", LOOP, (pos) => middle(pos, "next"), (pos) => middle(pos, "text"), 
 
 // The far one carries the blame back during training: the loop that learns.
 const RAIL = [FRONT + 1.6, FRONT + 1.9];
-track("backprop", RAIL, (pos) => middle(pos, "probabilities") - 0.6, (pos) => middle(pos, "embedding") + 0.7,
+const LOSS = 1.4;                              // the block of the loss stands this far past the probabilities, so that it does not hide them
+track("backprop", RAIL, (pos) => middle(pos, "probabilities") + LOSS - 0.6, (pos) => middle(pos, "embedding") + 0.7,
   (a, b) => [[b, RAIL[0]], [a, RAIL[0]], [a, RAIL[1]], [b, RAIL[1]]]);
 
-// Makes a slice of a built part a block of glass: what the part holds goes inside, and the edges of the glass over it.
-const lamps = [];                              // the lights at the ends of the strands, which run through the block when its part is chosen
-const dark = [];                               // the slices that have no light in them yet
-function fill(slice, id, thick, height) {
+// Makes a box of a built part a block of glass: what the part holds goes inside, and the edges of the glass over it.
+// A part can stand as a row of boxes; nth says which one this is, counted from the front.
+const lamps = [];                              // what is inside each block of glass. `move` is there once its light has been drawn
+function fill(slice, id, box, nth) {
+  const { thick, height, back, front } = box;
   const [strands, ends] = ["strands", "ends"].map((name) => el("image", { class: name }, slice));
   const edges = (...points) => "M" + points.map((p) => pt(...p)).join("L");
-  const near = [thick, FRONT, height], left = [0, FRONT, height], right = [thick, BACK, height], foot = [thick, FRONT, 0];
+  const near = [thick, front, height], left = [0, front, height], right = [thick, back, height], foot = [thick, front, 0];
   el("path", { class: "rim", d: edges(left, near, right) + edges(near, foot)
-    + edges(left, [0, FRONT, 0], foot, [thick, BACK, 0], right, [0, BACK, height], left) }, slice);
-  dark.push({ id, light() {
-    const inner = glass(HOLDS[id](BUILT[id]), thick, height);
-    for (const [image, canvas] of [[strands, inner.strands], [ends, inner.ends]]) {
-      for (const key in inner.place) image.setAttribute(key, inner.place[key]);
-      canvas.toBlob((blob) => image.setAttribute("href", URL.createObjectURL(blob)));
+    + edges(left, [0, front, 0], foot, [thick, back, 0], right, [0, back, height], left) }, slice);
+  const lamp = { id, ends, move: null, light() {
+    const { move, place, ...pictures } = glass(HOLDS[id](BUILT[id], nth), box);
+    lamp.move = move;
+    for (const [image, canvas] of [[strands, pictures.strands], [ends, pictures.ends]]) {
+      for (const key in place) image.setAttribute(key, place[key]);
+      canvas.toBlob((blob) => {
+        if (lamp.move !== move) return;                                    // it has been drawn again since: a newer picture is coming
+        URL.revokeObjectURL(image.getAttribute("href"));                   // the picture it replaces, if there was one
+        image.setAttribute("href", URL.createObjectURL(blob));
+      });
     }
-    lamps.push({ id, ends, from: inner.from });
-  } });
+  } };
+  lamps.push(lamp);
 }
-// The light goes on in one block after another, once the page is up: all at once would keep a small machine busy for too long.
+const light = (id) => lamps.forEach((lamp) => { if (lamp.id === id) lamp.light(); });
+// The light goes on in one part after another, once the page is up: all at once would keep a small machine busy for too long.
 function lightUp() {
-  const chosen = dark.findIndex(({ id }) => id === active?.id);            // the chosen part goes first
-  dark.splice(Math.max(chosen, 0), 1)[0]?.light();
-  if (dark.length) setTimeout(lightUp, 30);
+  const waiting = lamps.filter((lamp) => !lamp.move);
+  const next = waiting.find((lamp) => lamp.id === active?.id) ?? waiting[0];   // the chosen part goes first
+  if (!next) return;
+  light(next.id);
+  setTimeout(lightUp, 30);
+}
+// Draws the light of some parts again, because what they hold has changed. Those in view get to see the new light come in.
+function relight(...ids) {
+  ids = ids.filter((id) => lamps.some((lamp) => lamp.id === id && lamp.move));   // without light yet, a part will get the new one anyway
+  ids.forEach(light);
+  running = ids.filter((id) => inView.includes(id));
+  if (!running.length) return;
+  beam = 0;
+  run();
 }
 
 // The slices standing on the plate, back to front so nearer ones cover farther ones.
@@ -132,32 +151,34 @@ LINE.forEach(([id, thick, height], i) => {
   // a part that appears several times can say that only its first sheets exist yet
   const built = BUILT[id] && placed[id] <= (BUILT[id].sheets ?? Infinity);
   const g = instance(id, built);
-  const bars = id === "probabilities" ? 7 : 1;                 // probabilities stand as a row of bars
+  const bars = id === "probabilities" ? 5 : 1;                 // probabilities stand as a row of bars, the five highest of them
   const y0 = id === "next" ? FRONT - 0.8 : BACK;               // the new token is a single tile
-  const step = (FRONT - y0) / bars, inset = bars > 1 ? 0.1 : 0;
+  const step = (FRONT - y0) / bars, inset = bars > 1 ? 0.2 : 0;
   const slice = el("g", {}, g);                // drawn once, as if it stood at the start of the line. After that it only moves
-  for (let b = 0; b < bars; b++) setBox(makeBox(slice), 0, thick, y0 + b * step + inset, y0 + (b + 1) * step - inset, 0, height);
-  if (built && typeof HOLDS !== "undefined" && HOLDS[id]) {
-    fill(slice, id, thick, height);
-    if (i < LINE.length - 1) pictured.push(i);
+  const holds = built && typeof HOLDS !== "undefined" && HOLDS[id];
+  for (let b = 0; b < bars; b++) {             // the far ones first
+    const back = y0 + b * step + inset, front = y0 + (b + 1) * step - inset;
+    setBox(makeBox(slice), 0, thick, back, front, 0, height);
+    if (holds) fill(slice, id, { thick, height, back, front }, bars - 1 - b);
   }
+  if (holds && i < LINE.length - 1) pictured.push(i);
   redraw.push((pos) => slice.setAttribute("transform", "translate(" + pt(pos[i][0], 0, 0) + ")"));
 });
 
 // A block standing on the far path, level with one of the slices.
-function stand(id, level, half, height) {
+function stand(id, level, half, height, past = 0) {
   const box = makeBox(instance(id));
   redraw.push((pos) => {
-    const x = middle(pos, level);
+    const x = middle(pos, level) + past;
     setBox(box, x - half, x + half, FRONT + 1.35, FRONT + 2.15, 0, height);
   });
 }
 stand("optimizer", "embedding", 0.7, 1.0);
-stand("loss", "probabilities", 0.6, 1.3);
+stand("loss", "probabilities", 0.6, 0.8, LOSS);
 
 // ---- camera: which part of the drawing is on screen ---------------------------
 
-const CLOSE = 2.2;                             // how many times nearer the camera comes for a chosen part
+const CLOSE = 3.4;                             // how many times nearer the camera comes at most: small parts need it, for large ones there is less room
 const narrow = matchMedia("(max-width: 820px)");   // there the drawing keeps its size and scrolls sideways instead, see centre()
 
 // The eight corners of a box in the world.
@@ -204,13 +225,16 @@ const camera = aimed.slice();                  // the window on screen now
 
 const BEAM = 900;                              // ms the light takes to run through the chosen block
 let beam = 1;                                  // how far it has come: 0 where it enters, 1 at the face
+let running = [];                              // the parts whose light is on its way
+let inView = [];                               // the chosen part, and for an operation also what it reads and what it writes
 
 function draw() {
   const pos = positions(open, room);
   redraw.forEach((piece) => piece(pos));
-  for (const { id, ends, from } of lamps) {
-    const left = id === active?.id ? (1 - beam) ** 2 : 0;                  // the way it still has to go: it slows down towards the face
-    ends.setAttribute("transform", "translate(" + from.map((n) => (n * left).toFixed(1)).join(",") + ")");
+  for (const { id, ends, move } of lamps) {
+    if (!move) continue;
+    const left = running.includes(id) ? (1 - beam) ** 2 : 0;               // the way it still has to go: it slows down towards the end
+    ends.setAttribute("transform", move(left));
     ends.style.opacity = left ? Math.min(1, beam * 5) : "";
   }
   fig.setAttribute("viewBox", camera.map((n) => n.toFixed(1)).join(" "));
@@ -290,7 +314,11 @@ function arrive(panel, view) {
 function select(id) {
   const before = active;
   active = find(id) || null;
-  if (active !== before) beam = 0;             // light sets out through the part that was just chosen
+  inView = active ? [active.id, active.takes, active.gives] : [];
+  if (active !== before) {                     // light sets out through the part that was just chosen
+    running = [active?.id];
+    beam = 0;
+  }
   fig.classList.toggle("has-active", !!active);
   for (const node of pieces()) node.classList.toggle("is-active", !!active && node.dataset.part === active.id);
   wheel.go(ENTRIES.indexOf(active));
@@ -328,9 +356,7 @@ function select(id) {
   arrive(document.getElementById("panel"), view);
 
   say(active);
-  // the faces to be seen whole: the chosen part's, and for an operation also what it reads and what it writes
-  const whole = active ? [active.id, active.takes, active.gives] : [];
-  roomy = LINE.map(([part], i) => pictured.includes(i) && whole.includes(part) ? 1 : 0);
+  roomy = LINE.map(([part], i) => pictured.includes(i) && inView.includes(part) ? 1 : 0);      // their faces are to be seen whole
   if (active) setOpen(true); else run();
   if (active !== before) scrollTo({ top: 0, behavior: still ? "auto" : "smooth" });   // a new part is read from its start
   centre();

@@ -1,5 +1,5 @@
 // The parts of the model, in the order text passes through them.
-// For an operation, `takes` and `gives` name the data part it reads and the one it writes.
+// `takes` names the data part that a part is made from, and `gives` the one that an operation writes.
 
 const PARTS = [
   { id: "text", name: "text", kind: "data",
@@ -54,7 +54,7 @@ const PARTS = [
     line: "how likely each token is to come next",
     about: "One bar per token the model knows. Before any training the bars are all about the same height: the model has no idea yet." },
 
-  { id: "next", name: "next token", kind: "data",
+  { id: "next", name: "next token", kind: "data", takes: "probabilities",
     line: "one token is drawn, then it all runs again",
     about: "One token is drawn from the probabilities and added to the end of the text. Then the whole pipeline runs again on the longer text. That loop is how the model writes." },
 
@@ -88,6 +88,6 @@ const LINE = [
   ["unembedding", 2.0, 4.8],
   ["logits", 0.14, 5.0],
   ["softmax", 0.5, 5.0],
-  ["probabilities", 0.5, 1.6],
+  ["probabilities", 0.5, 2.0],
   ["next", 0.8, 0.8],
 ];

@@ -325,7 +325,7 @@ button {
 .inst.is-active image { opacity: 1; }
 .has-active .inst:not(.is-active):not(.is-hover) image { opacity: 0.5; }
 .inst image:not([href]) { opacity: 0; }         /* it goes on softly once it has been drawn */
-.inst.is-active .ends { transition: none; }     /* this light is on the move, see draw() */
+.stage.is-moving .ends { transition: none; }    /* this light may be on the move, see draw() */
 
 /* the edges of the glass, over the light */
 .rim {
@@ -555,6 +555,7 @@ select {
 }
 
 .bars .tick-line.is-zero { stroke: #3f3f5c; }   /* the line the bars grow from, one step brighter */
+.bars .tick-line.is-mark { stroke: var(--accent-hi); stroke-dasharray: 4 4; }
 
 .bars .tick {
   fill: var(--ink-3);
@@ -776,7 +777,76 @@ select {
   font-variant-numeric: tabular-nums;
 }
 
+/* ---- the temperature slider, and the table that follows the steps of softmax ---- */
+
+/* drawn by us, because every browser draws a slider in its own way and some hide the track on a dark page */
+input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  display: block;
+  width: 100%;
+  height: 24px;
+  margin: 0;
+  background: linear-gradient(var(--edge), var(--edge)) center / 100% 4px no-repeat;
+  cursor: pointer;
+}
+
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+input[type="range"]::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+/* with the keyboard on it, the knob glows. No frame round the slider */
+input[type="range"]:focus-visible { outline: none; }
+input[type="range"]:focus-visible::-webkit-slider-thumb { background: var(--accent-hi); box-shadow: 0 0 0 5px rgba(143, 124, 255, 0.35); }
+input[type="range"]:focus-visible::-moz-range-thumb { background: var(--accent-hi); box-shadow: 0 0 0 5px rgba(143, 124, 255, 0.35); }
+
+.range-ends {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 4px;
+  color: var(--ink-3);
+  font-size: 13px;
+}
+
+.caption b { color: var(--ink); font-weight: 400; }
+
+.steps {
+  width: 100%;
+  border-collapse: collapse;
+  color: var(--ink-2);
+  font: 13px/1.4 var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.steps th,
+.steps td {
+  padding: 4px 0 4px 10px;
+  text-align: right;
+  vertical-align: bottom;
+}
+
+.steps th { color: var(--ink-3); font-weight: 400; font-size: 12px; }
+.steps th:first-child,
+.steps td:first-child { padding-left: 0; text-align: left; }
+.steps td:first-child,
+.steps td:last-child { color: var(--ink); }
+.steps tr:nth-last-child(2) td,
+.steps thead th { border-bottom: 1px solid var(--edge); }
+
 #panel-view { max-width: 640px; }
+#panel-view:not(:empty) { margin-bottom: 20px; }
 
 /* on a wide screen the part in focus is split in two: the words on the left, the picture on the right */
 @media (min-width: 1240px) {

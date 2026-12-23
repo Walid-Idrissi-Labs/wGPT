@@ -13,6 +13,7 @@ from prepare import DATA
 from wgpt.embedding import Embedding
 from wgpt.linear import Linear
 from wgpt.model import GPT, Config
+from wgpt.softmax import softmax
 from wgpt.tokenizer import UNKNOWN, Tokenizer
 
 REPO = "https://github.com/Walid-Idrissi-Labs/wGPT/blob/main/"
@@ -32,9 +33,9 @@ def count(ids, token, step=2**24):
     return sum(int((ids[i:i + step] == token).sum()) for i in range(0, len(ids), step))
 
 
-def rounded(array):
+def rounded(array, digits=4):
     """A float array as plain lists for the page. 4 decimals are plenty for a colour."""
-    return np.round(array.astype(np.float64), 4).tolist()      # as 64-bit, so the file says 0.0123, not 0.012299999594688416
+    return np.round(array.astype(np.float64), digits).tolist()   # as 64-bit, so the file says 0.0123, not 0.012299999594688416
 
 
 def largest(array):
@@ -66,6 +67,7 @@ start = train[:EXAMPLE]                                                    # the
 vectors = embedding.forward(start)                                         # (T, C): one row of the table per token
 logits = unembedding.forward(vectors)                                      # (T, V): for each token, a score per possible next token
 assert np.allclose(logits, model.forward(start[None])[0], atol=1e-7)       # the same numbers the model gives in one go
+scores = rounded(logits, 6)                                                # the page turns these into probabilities itself, so more digits
 
 page = {
     "text": {
@@ -142,7 +144,26 @@ page = {
         ],
         "scale": largest(logits),
         "tokens": start.tolist(),
-        "table": rounded(logits),                                          # (T, V): one row of scores per token of the text
+        "table": scores,                                                   # (T, V): one row of scores per token of the text
+    },
+    "softmax": {
+        "code": link(softmax),
+        "facts": [
+            ["scores in", str(config.vocab_size)],
+            ["probabilities out", str(config.vocab_size)],
+            ["numbers to learn", "0"],
+        ],
+        "checks": [[t, warmth, rounded(softmax(np.array(scores[t]), warmth), 6)]          # the page has a softmax of its own, for its slider:
+                   for t, warmth in [(1, 1), (1, 0.01), (5, 0.003), (23, 2)]],            # it must agree on these tokens and temperatures
+    },
+    "probabilities": {
+        "code": link(softmax),
+        "facts": [
+            ["tokens shown", str(len(start))],
+            ["probabilities per token", str(config.vocab_size)],
+            ["they add up to", "100%"],
+            [f"one in {config.vocab_size}", f"{1 / config.vocab_size:.2%}"],
+        ],
     },
 }
 

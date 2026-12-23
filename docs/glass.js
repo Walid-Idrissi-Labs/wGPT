@@ -11,7 +11,8 @@ const numbersOf = (rows, cols, scale, value) => {
   return { rows, cols, colour: (r, c) => colour(value(r, c)) };
 };
 
-// HOLDS[id](data) gives a grid of strands: their colours, and maybe the sign at the end of each. Or it gives words to set into the glass.
+// HOLDS[id](data) gives a grid of strands: their colours, and maybe the sign at the end of each. Or it gives words to set into the glass,
+// or for one of a row of bars, how far it is filled with light.
 const HOLDS = {
   text: (data) => ({ words: data.start.slice(0, data.example).trim().split(/\s+/) }),
   // every token the tokenizer knows. The last row is not full: no sign, no strand
@@ -30,6 +31,22 @@ const HOLDS = {
   vectors: (data) => numbersOf(data.table[0].length, data.table.length, data.scale, (r, c) => data.table[c][r]),
   unembedding: (data) => numbersOf(data.weight.length, data.weight[0].length, data.scale, (r, c) => data.weight[r][c]),
   logits: (data) => numbersOf(data.table[0].length, data.table.length, data.scale, (r, c) => data.table[c][r]),
+  // A strand goes in with the colour of a score and comes out as a probability, the brighter the likelier. It stands for three
+  // neighbouring tokens: the best of their scores goes in, and what comes out is the probability that it is one of them.
+  softmax() {
+    const { table, scale } = DATA.logits, score = colourScale(scale);
+    const three = (row, r) => row.slice(3 * r, 3 * r + 3);
+    const out = probabilities();
+    // the brightness is the square root of the probability: that is how the eye takes light, and it lets small ones glow a little
+    const glow = (p) => rgb(POS.map((v) => Math.round(v * Math.sqrt(p))));
+    return { rows: Math.ceil(table[0].length / 3), cols: table.length,
+      colour: (r, c, way) => (way < 0.5 ? score(Math.max(...three(table[c], r))) : glow(three(out[c], r).reduce((a, b) => a + b, 0))) };
+  },
+  // the likeliest tokens after the picked one, a bar for each, the likeliest in front
+  probabilities(data, nth) {
+    const row = probabilities()[chosen], order = row.map((_, id) => id).sort((a, b) => row[b] - row[a]);
+    return { level: row[order[nth]] / row[order[0]], sign: glyph(order[nth]) };
+  },
 };
 
 // ---- drawing it ----
@@ -42,11 +59,13 @@ const WALL = 0.14;                               // the clear glass between the 
 const SMOKE = 0.8;                               // the glass is smoky: this deep under the surface, a third of the light is left
 const DARK = 1.9;                                // and this deep, there is too little left to draw
 
-// The inside of a block as if it stood at the start of the line. `from` is the way back from the ends to where the light comes in.
-function glass(held, thick, height) {
+// The inside of a block as if it stood at the start of the line, reaching from `back` to `front` across the plate.
+// move(left) says where the picture of the lights stands while the light still has a share of its way to go: 1 at the start, 0 at the end.
+function glass(held, box) {
+  const { thick, height, back, front } = box;
   const wall = Math.min(WALL, thick / 5, height / 5);
-  const x = at(0, FRONT, 0)[0], y = at(0, BACK, height)[1];                // the corner of the pictures on the drawing, and their size
-  const place = { x, y, width: at(thick, BACK, 0)[0] - x, height: at(thick, FRONT, 0)[1] - y };
+  const x = at(0, front, 0)[0], y = at(0, back, height)[1];                // the corner of the pictures on the drawing, and their size
+  const place = { x, y, width: at(thick, back, 0)[0] - x, height: at(thick, front, 0)[1] - y };
   const picture = (fine) => {                    // fine: pixels for one unit of the drawing
     const canvas = document.createElement("canvas");
     canvas.width = Math.ceil(place.width * fine);
@@ -58,89 +77,13 @@ function glass(held, thick, height) {
   const fine = devicePixelRatio > 1 ? 3 : 2;
   const strands = picture(fine / 2), ends = picture(fine);                 // the strands look soft anyway, so half as fine will do
 
-  const line = (a, b) => { strands.beginPath(); strands.moveTo(...a); strands.lineTo(...b); strands.stroke(); };
-  // writes in a plane inside the block. `right` and `down` are the two directions of that plane
-  const write = (ctx, text, spot, right, down, size, colour, align) => {
-    ctx.save();
-    ctx.transform(...at(...right), ...at(...down), ...at(...spot));
-    ctx.scale(size / 20, size / 20);             // browsers draw letters badly at a font size below one pixel
-    ctx.font = "600 20px ui-monospace, Menlo, Consolas, monospace";
-    ctx.textAlign = align;
-    ctx.textBaseline = "middle";
-    ctx.fillStyle = colour;
-    ctx.fillText(text, 0, 0);
-    ctx.restore();
-  };
-
   // the three far edges of the block, seen through it
   strands.strokeStyle = "rgba(198, 190, 255, 0.22)";
   strands.lineWidth = 0.8;
-  for (const p of [[thick, BACK, 0], [0, FRONT, 0], [0, BACK, height]]) line(at(0, BACK, 0), at(...p));
+  for (const p of [[thick, back, 0], [0, front, 0], [0, back, height]]) line(strands, at(0, back, 0), at(...p));
 
-  let from;
-  if (held.words) {
-    // letters that stand in the glass: the same words from the bottom up, brighter towards the top
-    const row = DEPTH / (held.words.length + 1);                            // the first row stays free: the next block stands in front of it
-    const size = Math.min((thick - 2 * wall) / (0.62 * Math.max(...held.words.map((word) => word.length))), row / 1.2);
-    const words = (ctx, z, colour) => held.words.forEach((word, i) =>
-      write(ctx, word, [wall, BACK + (i + 1.5) * row, z], [1, 0, 0], [0, 1, 0], size, colour, "left"));
-    for (let k = 0; k < 14; k++) {
-      const up = k / 14;
-      words(strands, wall / 2 + (height - wall) * up, "rgba(143, 124, 255, " + (0.05 + 0.4 * up * up).toFixed(3) + ")");
-    }
-    words(ends, height - wall / 2, "#f2f0ff");
-    from = at(0, 0, -height);
-  } else {
-    // there is room for a few hundred strands, so a big table gives one number in every few
-    const wide = DEPTH - 2 * wall, tall = height - 2 * wall, end = thick - wall;
-    const everyRow = Math.ceil(held.rows * PITCH / tall), everyCol = Math.ceil(held.cols * PITCH / wide);
-    const rows = Math.ceil(held.rows / everyRow), cols = Math.ceil(held.cols / everyCol);
-    const dy = wide / cols, dz = tall / rows, cell = Math.min(dy, dz);
-    const all = [];
-    for (let r = 0; r < rows; r++) {
-      for (let c = 0; c < cols; c++) {
-        const sign = held.sign?.(r, c);
-        if (sign !== "") all.push({ sign, colour: held.colour(r * everyRow, c * everyCol), y: FRONT - wall - (c + 0.5) * dy, z: height - wall - (r + 0.5) * dz });
-      }
-    }
-    const [vx, vy, vz] = VIEW;
-    all.sort((a, b) => (a.y - b.y) * vy + (a.z - b.z) * vz);                // the far ones first, so nearer ones cover them
-
-    const see = (colour, much) => colour.replace(")", ", " + much.toFixed(3) + ")");      // the same colour, see-through
-    const width = Math.min(0.8 * cell, STRAND) * K;
-    for (const { colour, y, z } of all) {
-      const under = Math.min((FRONT - y) / vy, (height - z) / vz);          // how deep it lies under the near side and the top
-      const start = under > DARK ? Math.max(0, thick - DARK * vx) : 0;      // of a deep strand only the last stretch is seen, through the face
-      const a = at(start, y, z), b = at(end, y, z), run = strands.createLinearGradient(...a, ...b);
-      for (const t of [0, 0.4, 0.8, 1]) {
-        const x = start + t * (end - start);
-        run.addColorStop(t, see(colour, Math.exp(-Math.min(under, (thick - x) / vx) / SMOKE) * (0.25 + 0.75 * x / end)));   // brighter towards the end
-      }
-      strands.strokeStyle = run;
-      for (const [part, mix] of [[1, "source-over"], [0.35, "lighter"]]) {  // a bright core makes the strand look round
-        strands.lineWidth = part * width;
-        strands.globalCompositeOperation = mix;
-        line(a, b);
-      }
-    }
-    for (const { sign, colour, y, z } of all) {
-      if (sign) {
-        write(ends, sign, [end, y, z], [0, -1, 0], [0, 0, -1], 0.95 * cell * Math.min(1, 1.6 / sign.length), "#f2f0ff", "center");
-        continue;
-      }
-      ends.save();
-      ends.transform(...at(0, -1, 0), ...at(0, 0, -1), ...at(end, y, z));
-      ends.globalCompositeOperation = "lighter";
-      for (const [part, much] of [[0.42, 1], [0.21, 0.6]]) {                // a dot of light with a brighter middle
-        ends.fillStyle = see(colour, much);
-        ends.beginPath();
-        ends.roundRect(-part * dy, -part * dz, 2 * part * dy, 2 * part * dz, part * cell);
-        ends.fill();
-      }
-      ends.restore();
-    }
-    from = at(-end, 0, 0);
-  }
+  const draw = held.words ? drawWords : held.level === undefined ? drawStrands : drawBar;
+  const move = draw(held, { ...box, wall, strands, ends });
 
   // The lights spill a little: the picture over itself, made small and then large again. That is a blur every browser has.
   const { canvas } = ends, small = document.createElement("canvas");
@@ -152,5 +95,121 @@ function glass(held, thick, height) {
   ends.globalAlpha = 0.7;
   ends.drawImage(small, 0, 0, canvas.width, canvas.height);
 
-  return { strands: strands.canvas, ends: canvas, place, from };
+  return { strands: strands.canvas, ends: canvas, place, move };
+}
+
+const see = (colour, much) => colour.replace(")", ", " + much.toFixed(3) + ")");            // the same colour, see-through
+const shift = ([dx, dy]) => (left) => "translate(" + (dx * left).toFixed(1) + "," + (dy * left).toFixed(1) + ")";
+
+function line(ctx, a, b) {
+  ctx.beginPath();
+  ctx.moveTo(...a);
+  ctx.lineTo(...b);
+  ctx.stroke();
+}
+
+// a strand: a line with a bright core, which makes it look round
+function strand(ctx, a, b, thickness, colour) {
+  ctx.save();
+  ctx.strokeStyle = colour;
+  for (const [part, mix] of [[1, "source-over"], [0.35, "lighter"]]) {
+    ctx.lineWidth = part * thickness * K;
+    ctx.globalCompositeOperation = mix;
+    line(ctx, a, b);
+  }
+  ctx.restore();
+}
+
+// a dot of light with a brighter middle, wide and tall. `right` and `down` are the two directions of the plane it lies in
+function dot(ctx, spot, right, down, wide, tall, colour) {
+  ctx.save();
+  ctx.transform(...at(...right), ...at(...down), ...at(...spot));
+  ctx.globalCompositeOperation = "lighter";
+  for (const [part, much] of [[0.5, 1], [0.25, 0.6]]) {
+    ctx.fillStyle = see(colour, much);
+    ctx.beginPath();
+    ctx.roundRect(-part * wide, -part * tall, 2 * part * wide, 2 * part * tall, part * Math.min(wide, tall));
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+// letters in such a plane
+function write(ctx, text, spot, right, down, size, colour, align) {
+  ctx.save();
+  ctx.transform(...at(...right), ...at(...down), ...at(...spot));
+  ctx.scale(size / 20, size / 20);               // browsers draw letters badly at a font size below one pixel
+  ctx.font = "600 20px ui-monospace, Menlo, Consolas, monospace";
+  ctx.textAlign = align;
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = colour;
+  ctx.fillText(text, 0, 0);
+  ctx.restore();
+}
+
+// Letters that stand in the glass: the same words from the bottom up, brighter towards the top. Their light rises.
+function drawWords({ words }, { thick, height, back, front, wall, strands, ends }) {
+  const row = (front - back) / (words.length + 1);                          // the first row stays free: the next block stands in front of it
+  const size = Math.min((thick - 2 * wall) / (0.62 * Math.max(...words.map((word) => word.length))), row / 1.2);
+  const layer = (ctx, z, colour) => words.forEach((word, i) =>
+    write(ctx, word, [wall, back + (i + 1.5) * row, z], [1, 0, 0], [0, 1, 0], size, colour, "left"));
+  for (let k = 0; k < 14; k++) {
+    const up = k / 14;
+    layer(strands, wall / 2 + (height - wall) * up, "rgba(143, 124, 255, " + (0.05 + 0.4 * up * up).toFixed(3) + ")");
+  }
+  layer(ends, height - wall / 2, "#f2f0ff");
+  return shift(at(0, 0, -height));
+}
+
+// Strands along the way of the text. Their light comes in at the back and runs to the far face.
+function drawStrands(held, { thick, height, back, front, wall, strands, ends }) {
+  // there is room for a few hundred strands, so a big table gives one number in every few
+  const wide = front - back - 2 * wall, tall = height - 2 * wall, end = thick - wall;
+  const everyRow = Math.ceil(held.rows * PITCH / tall), everyCol = Math.ceil(held.cols * PITCH / wide);
+  const rows = Math.ceil(held.rows / everyRow), cols = Math.ceil(held.cols / everyCol);
+  const dy = wide / cols, dz = tall / rows, cell = Math.min(dy, dz);
+  const all = [];
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const sign = held.sign?.(r, c);
+      const colour = (way) => held.colour(r * everyRow, c * everyCol, way);  // way: how far along the strand, from 0 to 1
+      if (sign !== "") all.push({ sign, colour, y: front - wall - (c + 0.5) * dy, z: height - wall - (r + 0.5) * dz });
+    }
+  }
+  const [vx, vy, vz] = VIEW;
+  all.sort((a, b) => (a.y - b.y) * vy + (a.z - b.z) * vz);                  // the far ones first, so nearer ones cover them
+
+  for (const { colour, y, z } of all) {
+    const under = Math.min((front - y) / vy, (height - z) / vz);            // how deep it lies under the near side and the top
+    const start = under > DARK ? Math.max(0, thick - DARK * vx) : 0;        // of a deep strand only the last stretch is seen, through the face
+    const a = at(start, y, z), b = at(end, y, z), run = strands.createLinearGradient(...a, ...b);
+    for (const t of [0, 0.4, 0.8, 1]) {
+      const x = start + t * (end - start);
+      run.addColorStop(t, see(colour(x / end), Math.exp(-Math.min(under, (thick - x) / vx) / SMOKE) * (0.25 + 0.75 * x / end)));   // brighter towards the end
+    }
+    strand(strands, a, b, Math.min(0.8 * cell, STRAND), run);
+  }
+  for (const { sign, colour, y, z } of all) {
+    if (sign) write(ends, sign, [end, y, z], [0, -1, 0], [0, 0, -1], 0.95 * cell * Math.min(1, 1.6 / sign.length), "#f2f0ff", "center");
+    else dot(ends, [end, y, z], [0, -1, 0], [0, 0, -1], 0.84 * dy, 0.84 * dz, colour(1));
+  }
+  return shift(at(-end, 0, 0));
+}
+
+// A bar with light standing in it up to a level, and the sign on top of the light. The light rises from the foot.
+function drawBar({ level, sign }, { thick, height, back, front, wall, strands, ends }) {
+  const SIGN = 0.36;                             // the room for the sign above the highest light
+  const top = wall + level * (height - 2 * wall - SIGN), middle = (back + front) / 2;
+  for (const y of [-1, 0, 1].map((i) => middle + i * (front - back - 2 * wall) / 3)) {
+    for (const x of [-1, 0, 1].map((i) => thick / 2 + i * (thick - 2 * wall) / 3)) {
+      const foot = at(x, y, wall), light = ends.createLinearGradient(...foot, ...at(x, y, top));
+      strand(strands, foot, at(x, y, height - wall), 0.05, "rgba(143, 124, 255, 0.2)");     // unlit, all the way up
+      light.addColorStop(0, see(rgb(POS), 0.15));
+      light.addColorStop(1, see(rgb(POS), 0.5));
+      strand(ends, foot, at(x, y, top), 0.07, light);
+    }
+  }
+  write(ends, sign, [thick - wall, middle, top + SIGN / 2], [0, -1, 0], [0, 0, -1], 0.34 * Math.min(1, 1.6 / sign.length), "#f2f0ff", "center");
+  const foot = at(thick / 2, middle, wall)[1];
+  return (left) => "matrix(1 0 0 " + (1 - left).toFixed(3) + " 0 " + (left * foot).toFixed(1) + ")";
 }
