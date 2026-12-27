@@ -42,11 +42,17 @@ const HOLDS = {
     return { rows: Math.ceil(table[0].length / 3), cols: table.length,
       colour: (r, c, way) => (way < 0.5 ? score(Math.max(...three(table[c], r))) : glow(three(out[c], r).reduce((a, b) => a + b, 0))) };
   },
-  // the likeliest tokens after the picked one, a bar for each, the likeliest in front. For the next token: the bars the arm chooses from
+  // The likeliest tokens after the picked one, a bar for each, the likeliest in front. Two parts mark one token among them:
+  // for the next token it is the one that was drawn, for the loss the one that really came.
   probabilities(data, nth) {
-    const drawn = active?.id === "next" ? fetched : null, row = drawn ? drawn.chances : probabilities()[chosen];
-    const id = (drawn ? drawn.bars : row.map((_, j) => j).sort((a, b) => row[b] - row[a]))[nth];
-    return { level: row[id] / Math.max(...row), sign: glyph(id), drawn: id === drawn?.token };
+    const one = active?.id === "next" ? fetched : active?.id === "loss" ? answer() : null, row = one ? one.chances : probabilities()[chosen];
+    const id = (one ? one.bars : row.map((_, j) => j).sort((a, b) => row[b] - row[a]))[nth];
+    return { level: row[id] / Math.max(...row), sign: glyph(id), marked: id === one?.token };
+  },
+  // the average surprise over the example. A strand for each surprise runs into it: as bright as it is great, full for a model with no idea
+  loss() {
+    const surprises = exampleIds().map((_, t) => answer(t).surprise), noIdea = Math.log(DATA.tokenizer.tokens.length);
+    return { letter: (surprises.reduce((a, b) => a + b, 0) / surprises.length).toFixed(2), fed: surprises.map((s) => Math.min(1, s / noIdea)) };
   },
   // the token the arm has put there
   next: () => ({ letter: glyph(fetched.token) }),
@@ -166,9 +172,18 @@ function drawWords({ words }, { thick, height, back, front, wall, strands, ends 
   return shift(at(0, 0, -height));
 }
 
-// One letter, from the back of the block to the side that faces us. Its light comes forward.
-function drawLetter({ letter }, { thick, height, back, front, wall, strands, ends }) {
-  const size = 1.35 * (height - 2 * wall) * Math.min(1, 1.25 / letter.length), from = back + wall, to = front - wall;
+// A letter or a number, from the back of the block to the side that faces us. Its light comes forward.
+// If it says what it is made of, a strand for each of those numbers runs in from the back, in three rows.
+function drawLetter({ letter, fed = [] }, { thick, height, back, front, wall, strands, ends }) {
+  const size = Math.min(1.35 * (height - 2 * wall), (thick - 2 * wall) / (0.6 * letter.length)), from = back + wall, to = front - wall;
+  const cols = Math.ceil(fed.length / 3);
+  fed.forEach((level, i) => {
+    const x = wall + (i % cols + 0.5) * (thick - 2 * wall) / cols, z = height - wall - (Math.floor(i / cols) + 0.5) * (height - 2 * wall) / 3;
+    const a = at(x, from, z), b = at(x, to, z), run = strands.createLinearGradient(...a, ...b);
+    run.addColorStop(0, see(rgb(POS), 0.1));
+    run.addColorStop(1, see(rgb(POS), 0.15 + 0.6 * level));                 // brighter towards the number
+    strand(strands, a, b, 0.05, run);
+  });
   const layer = (ctx, y, colour) => write(ctx, letter, [thick / 2, y, height / 2], [1, 0, 0], [0, 0, -1], size, colour, "center");
   deepen(12, (along, colour) => layer(strands, from + (to - from) * along, colour));
   layer(ends, to, "#f2f0ff");

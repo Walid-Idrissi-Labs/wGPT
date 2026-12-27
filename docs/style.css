@@ -356,9 +356,9 @@ button {
 .is-active .rim { stroke: #e4dfff; }
 .has-active .inst:not(.is-active):not(.is-hover) .rim { stroke: rgba(184, 176, 255, 0.55); }
 
-/* the bar the next token was drawn from */
-.has-active .inst:not(.is-active):not(.is-hover) .is-drawn { opacity: 1; }
-.has-active .inst:not(.is-active):not(.is-hover) .rim.is-drawn { stroke: #f2f0ff; stroke-width: 1.8; }
+/* the bar that matters to the chosen part: the token that was drawn, or the one that really came */
+.has-active .inst:not(.is-active):not(.is-hover) .is-marked { opacity: 1; }
+.has-active .inst:not(.is-active):not(.is-hover) .rim.is-marked { stroke: #f2f0ff; stroke-width: 1.8; }
 
 /* the arm that fetches that token: tubes of dark glass, each with a strand of light in it */
 .arm path { fill: none; stroke-linecap: round; stroke-linejoin: round; }
@@ -825,6 +825,30 @@ select {
   font-style: normal;
   font-variant-numeric: tabular-nums;
 }
+
+/* ---- the loss: a surprise under each token, the curve, and what the number means ---- */
+
+.columns .surprise {                /* a gauge: filled from the bottom up to its level */
+  --light: rgba(51, 140, 237, 0.6);
+  height: 30px;
+  margin: 0 2px;
+  border-radius: 2px;
+  background: linear-gradient(to top, var(--light) var(--level), rgba(143, 124, 255, 0.1) var(--level));
+}
+
+.columns .surprise.is-picked { --light: var(--accent-hi); }
+.bars .bar.is-picked { fill: var(--accent-hi); }
+
+.curve .line { fill: none; stroke: var(--ink-2); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+.curve .dot { fill: rgb(51, 140, 237); fill-opacity: 0.5; }
+.curve .ring { fill: none; stroke: var(--accent-hi); stroke-width: 1.5; }
+.curve .spot { fill: var(--ink); }
+
+.levels { max-width: 420px; }
+.levels li { grid-template-columns: 1fr 64px; row-gap: 2px; }
+.levels b { grid-column: 1 / -1; color: var(--ink-2); font: 13px/1.4 var(--sans); }
+.levels .is-model b { color: var(--ink); }
+.levels .is-model .meter { background: var(--accent-hi); }
 
 /* ---- the temperature slider, and the table that follows the steps of softmax ---- */
 

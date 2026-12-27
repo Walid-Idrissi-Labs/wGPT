@@ -12,6 +12,7 @@ import numpy as np
 from prepare import DATA
 from wgpt.embedding import Embedding
 from wgpt.linear import Linear
+from wgpt.loss import CrossEntropyLoss
 from wgpt.model import GPT, Config
 from wgpt.softmax import softmax
 from wgpt.tokenizer import UNKNOWN, Tokenizer
@@ -31,6 +32,21 @@ def link(thing):
 def count(ids, token, step=2**24):
     """How often a token id appears, counted a slice at a time so the file is never loaded whole."""
     return sum(int((ids[i:i + step] == token).sum()) for i in range(0, len(ids), step))
+
+
+def follows(ids, size, step=2**22):
+    """How often each token comes right after each other one, as a (size, size) table. Counted a slice at a time, like count."""
+    table = np.zeros(size * size, dtype=np.int64)
+    for i in range(0, len(ids) - 1, step):
+        run = ids[i:i + step + 1].astype(np.int64)                         # one token more than the slice, so no pair at an edge is lost
+        table += np.bincount(run[:-1] * size + run[1:], minlength=size * size)
+    return table.reshape(size, size)
+
+
+def surprise(counts):
+    """The loss of someone who knows these counts by heart and nothing else. Each row holds what came after one thing."""
+    share = counts / np.maximum(counts.sum(axis=-1, keepdims=True), 1)
+    return float(-(counts * np.log(np.where(counts > 0, share, 1))).sum() / counts.sum())
 
 
 def rounded(array, digits=4):
@@ -68,6 +84,12 @@ vectors = embedding.forward(start)                                         # (T,
 logits = unembedding.forward(vectors)                                      # (T, V): for each token, a score per possible next token
 assert np.allclose(logits, model.forward(start[None])[0], atol=1e-7)       # the same numbers the model gives in one go
 scores = rounded(logits, 6)                                                # the page turns these into probabilities itself, so more digits
+
+# ---- the loss: how surprised the model is by the token that really came next ----
+loss = CrossEntropyLoss()
+measure = lambda text: float(loss.forward(model.forward(text[None, :-1]), text[None, 1:]))    # every token but the last is seen, every token but the first is an answer
+held = float(np.mean([measure(valid[i:i + 10_001]) for i in range(0, 200_000, 10_000)]))      # on text it will never train on, in runs of 10,000 tokens
+pairs = follows(train, config.vocab_size)
 
 page = {
     "text": {
@@ -164,6 +186,25 @@ page = {
             ["they add up to", "100%"],
             [f"one in {config.vocab_size}", f"{1 / config.vocab_size:.2%}"],
         ],
+    },
+    "loss": {
+        "code": link(CrossEntropyLoss),
+        "facts": [
+            ["loss on the example", f"{measure(train[:EXAMPLE + 1]):.4f}"],
+            ["loss on validation text", f"{held:.4f}"],
+            ["loss with no idea at all", f"{np.log(config.vocab_size):.4f}"],
+            ["numbers to learn", "0"],
+        ],
+        "targets": train[1:EXAMPLE + 1].tolist(),                          # the token that really came after each token of the example
+        "levels": [                                                        # what the number means: this model, then someone who knows only so much
+            ["wGPT before any training", round(held, 4)],
+            ["no idea: every token equally likely", round(float(np.log(config.vocab_size)), 4)],
+            ["knowing how common each token is", round(surprise(pairs.sum(axis=0)), 4)],
+            ["knowing what tends to follow each token", round(surprise(pairs), 4)],
+        ],
+        # the page works the loss out itself. On these texts it must agree: the tokens seen, the tokens that came, the loss
+        "checks": [[text[:-1].tolist(), text[1:].tolist(), round(measure(text), 6)]
+                   for text in (train[:EXAMPLE + 1], train[5000:5000 + EXAMPLE + 1], valid[3000:3000 + EXAMPLE + 1])],
     },
     "next": {
         "code": link(GPT.generate),

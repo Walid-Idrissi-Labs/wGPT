@@ -58,7 +58,7 @@ const PARTS = [
     line: "one token is drawn, then it all runs again",
     about: "One token is drawn from the probabilities and added to the end of the text. Then the whole pipeline runs again on the longer text. That loop is how the model writes." },
 
-  { id: "loss", name: "loss", kind: "training",
+  { id: "loss", name: "loss", kind: "training", takes: "probabilities",
     line: "how wrong the guess was",
     about: "During training we know the real next token. The loss is a single number saying how surprised the model was to see it." },
 

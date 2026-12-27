@@ -290,7 +290,7 @@ const barChart = (count, lo, hi, format, marked) => {
   const dashes = marked === undefined ? null : svgNode("line", { class: "tick-line is-mark", x1: GUTTER, x2: W });
   svg.append(...(dashes ? [dashes] : []), outline, tag);
   let shown = [];
-  const draw = (values, top = hi) => {
+  const draw = (values, top = hi, picked) => {     // picked: the one bar that matters, if there is one
     shown = values;
     hi = top;
     highest.textContent = format(hi);
@@ -300,6 +300,7 @@ const barChart = (count, lo, hi, format, marked) => {
       bar.setAttribute("y", Math.min(y(0), y(v)));
       bar.setAttribute("height", Math.abs(y(0) - y(v)));
       bar.setAttribute("fill", rgb(v >= 0 ? POS : NEG));
+      bar.classList.toggle("is-picked", i === picked);
     });
   };
   const indexAt = (e) => {
@@ -391,16 +392,73 @@ const under = (chances, point) => {
 let written = [];                                // the example and every token drawn after it
 let last = null;                                 // the last draw: its probabilities, its random point, the token under it, the temperature
 const BARS = 5;                                  // how many tokens stand as bars of glass in the drawing
+// the bars when one token matters: that token and the likeliest others, in the order they have on the ruler
+const barsFor = (chances, token) =>
+  chances.map((_, id) => id).sort((a, b) => (b === token) - (a === token) || chances[b] - chances[a]).slice(0, BARS).sort((a, b) => a - b);
 const drawToken = (point = Math.random()) => {
   const chances = softmax(scoresAfter(written), temperature).chances, token = under(chances, point);
-  // the bars the arm chooses from: the drawn token and the likeliest others, in the order they have on the ruler
-  const bars = chances.map((_, id) => id).sort((a, b) => (b === token) - (a === token) || chances[b] - chances[a]).slice(0, BARS).sort((a, b) => a - b);
-  last = { chances, point, token, temperature, bars };
+  last = { chances, point, token, temperature, bars: barsFor(chances, token) };      // the bars are those the arm chooses from
   written.push(token);
 };
 const isOver = (draw = last) => draw.token === 0;   // END was drawn: the text is over, so the model stops, like GPT.generate
 const startOver = (point) => { written = exampleIds(); drawToken(point); };
 if (typeof DATA !== "undefined") startOver(DATA.next.checks[0][0][0]);           // the first point is Python's, so the page always opens the same
+
+// ---- the loss: how surprised the model is by the token that really came ----
+
+// The same steps as the Python loss: the highest score moved to 0, e to that, the total. The logarithm of the total minus the score of the right token.
+const surpriseAt = (scores, right) => {
+  const { moved, total } = softmax(scores, 1);
+  return Math.log(total) - moved[right];
+};
+// What the loss looks at after one token of the example: the probabilities, always at temperature 1, and the token that really came.
+const answer = (t = chosen) => {
+  const scores = DATA.logits.table[t], token = DATA.loss.targets[t], chances = softmax(scores, 1).chances;
+  return { chances, token, surprise: surpriseAt(scores, token), bars: barsFor(chances, token) };
+};
+
+// How a probability becomes a surprise: minus its logarithm, as a curve. A dot for each token of the example, and a ring round the picked one.
+const surpriseCurve = (count, noIdea) => {
+  const W = 566, LEFT = 44, TOP = 16, WIDE = W - LEFT - 12, TALL = 132, MOST = 7;      // a surprise above MOST is drawn at the top
+  const x = (p) => LEFT + p * WIDE, y = (s) => TOP + (1 - Math.min(s, MOST) / MOST) * TALL;
+  const svg = svgNode("svg", { class: "bars curve", viewBox: "0 0 " + W + " " + (TOP + TALL + 24), role: "img" });
+  const add = (tag, attrs, words) => {
+    const node = svgNode(tag, attrs);
+    if (words !== undefined) node.textContent = words;
+    svg.append(node);
+    return node;
+  };
+  add("line", { class: "tick-line is-zero", x1: LEFT, x2: x(1), y1: y(0), y2: y(0) });
+  add("line", { class: "tick-line is-mark", x1: LEFT, x2: x(1), y1: y(noIdea), y2: y(noIdea) });
+  for (const s of [0, noIdea]) add("text", { class: "tick", x: LEFT - 6, y: y(s) }, s ? s.toFixed(2) : "0");
+  for (const p of [0, 0.25, 0.5, 0.75, 1]) add("text", { class: "tick", x: x(p), y: y(0) + 14, style: "text-anchor: middle" }, p * 100 + "%");
+  let d = "";
+  for (let s = MOST; s > -0.01; s -= 0.05) d += (d ? "L" : "M") + x(Math.exp(-s)).toFixed(1) + " " + y(s).toFixed(1);
+  add("path", { class: "line", d });
+  const dots = Array.from({ length: count }, () => add("circle", { class: "dot", r: 3 }));
+  const ring = add("circle", { class: "ring", r: 7 }), tag = add("text", { class: "bar-label" });
+  const spot = add("circle", { class: "spot", r: 3, visibility: "hidden" });
+  const put = (node, p) => { node.setAttribute("cx", x(p)); node.setAttribute("cy", y(-Math.log(p))); };
+  const draw = (chances, picked) => {
+    dots.forEach((dot, i) => put(dot, chances[i]));
+    put(ring, chances[picked]);
+    const far = chances[picked] > 0.6;             // the words stand on the side where there is room
+    tag.setAttribute("x", x(chances[picked]) + (far ? -12 : 12));
+    tag.setAttribute("y", Math.max(y(-Math.log(chances[picked])) - 10, 10));
+    tag.style.textAnchor = far ? "end" : "start";
+    tag.textContent = percent(chances[picked]) + " gives " + (-Math.log(chances[picked])).toFixed(2);
+  };
+  // the probability under the pointer, with a spot on the curve there. Without an event the spot goes
+  const at = (e) => {
+    spot.setAttribute("visibility", e ? "visible" : "hidden");
+    if (!e) return null;
+    const box = svg.getBoundingClientRect();
+    const p = Math.max(Math.exp(-MOST), Math.min(1, ((e.clientX - box.left) * W / box.width - LEFT) / WIDE));
+    put(spot, p);
+    return p;
+  };
+  return { svg, draw, at, MOST };
+};
 
 // a heat map of a whole data part: one column per token of the example, too small to read
 const chipGrid = (table, rowHeight, prefix, unit, colour) => {
@@ -457,6 +515,8 @@ const flow = (part, box) => {
       heading("Goes out: ", partLink(part.gives)), DATA[part.gives] ? CHIP[part.gives]() : note("Not built yet."));
   } else if (part.id === "next") {
     box.append(heading("Drawn from: ", partLink("probabilities")), heading("Goes back to: ", partLink("text")));
+  } else if (part.id === "loss") {
+    box.append(heading("Reads: ", partLink("probabilities")), heading("Read by: ", partLink("backprop"), DATA.backprop ? "" : " (not built yet)"));
   } else if (part.kind === "data") {
     const maker = PARTS.find((p) => p.gives === part.id);
     if (maker) box.append(heading("Made by: ", partLink(maker.id)));
@@ -965,6 +1025,87 @@ const VIEWS = {
         "The five bars of glass above are these five, the likeliest in front. The fullest one is the highest of them, not 100%.",
         "This all comes from random weights for now" + (temperature === 1 ? ", so everything is about equally likely" : "") + ". Training will change that."],
     });
+  },
+
+  loss(data, box) {
+    const ids = DATA.logits.tokens, T = ids.length, V = DATA.tokenizer.tokens.length, noIdea = Math.log(V);
+    const all = ids.map((_, t) => answer(t));        // what the loss looks at after each token of the example
+    const mean = all.reduce((sum, { surprise }) => sum + surprise, 0) / T;
+    const given = all.map(({ chances, token }) => chances[token]);         // the probability the right token got, at each position
+
+    const row = tokenRow(ids, (t) => { choose(t); update(); });
+    const curve = surpriseCurve(T, noIdea);
+    // under each token, how surprised the model was by the one that came after it
+    const marks = all.map(({ surprise }) => {
+      const mark = document.createElement("span");
+      mark.className = "surprise";
+      mark.style.setProperty("--level", (100 * Math.min(1, surprise / curve.MOST)).toFixed(1) + "%");
+      return mark;
+    });
+    row.node.append(...marks);
+    const line = note("");
+
+    const chart = chanceChart(V, 1 / V);
+    const readout = cellReadout("Point at a bar to read its probability.");
+    chart.svg.addEventListener("pointermove", (e) => {
+      const j = chart.indexAt(e);
+      if (j === null) { chart.frame(); return readout.clear(); }
+      chart.frame(j);
+      readout.show(percent(all[chosen].chances[j]), " is the probability of " + tokenName(j) + (j === all[chosen].token ? ", the token that really came" : ""));
+    });
+    chart.svg.addEventListener("pointerleave", () => { chart.frame(); readout.clear(); });
+
+    const reading = cellReadout("Point at the curve to try other probabilities.");
+    curve.svg.addEventListener("pointermove", (e) => {
+      const p = curve.at(e);
+      reading.show(percent(p), " for the right token gives a surprise of " + (-Math.log(p)).toFixed(2));
+    });
+    curve.svg.addEventListener("pointerleave", () => { curve.at(); reading.clear(); });
+
+    const total = document.createElement("b");
+    total.textContent = mean.toFixed(4);
+    const most = Math.max(...data.levels.map(([, value]) => value));
+    const levels = document.createElement("ol");
+    levels.className = "top5 levels";
+    levels.append(...data.levels.map(([label, value], i) => {
+      const li = document.createElement("li"), b = document.createElement("b"), meter = document.createElement("span"), number = document.createElement("i");
+      if (i === 0) li.className = "is-model";        // the first one is this model
+      b.textContent = label;
+      meter.className = "meter";
+      meter.style.width = value / most * 100 + "%";
+      number.textContent = value.toFixed(3);
+      li.append(b, meter, number);
+      return li;
+    }));
+
+    const update = () => {
+      const { chances, token, surprise } = all[chosen], name = tokenName(ids[chosen]);
+      row.mark(chosen);
+      marks.forEach((mark, t) => mark.classList.toggle("is-picked", t === chosen));
+      chart.draw(chances, roundTop(Math.max(...chances)), token);
+      chart.label(token, glyph(token));
+      chart.svg.setAttribute("aria-label", "The " + V + " probabilities after " + name + ". The token that really came, " + tokenName(token) + ", got " + percent(chances[token]) + ".");
+      curve.draw(given, chosen);
+      curve.svg.setAttribute("aria-label", "The curve from probability to surprise: 100% gives 0, and the smaller the probability, the faster the surprise grows. " +
+        percent(chances[token]) + " gives " + surprise.toFixed(2) + ".");
+      line.textContent = "After " + name + " (token " + (chosen + 1) + " of " + T + ") really came " + tokenName(token) + ". The model gave it " + percent(chances[token]) +
+        ". Its surprise: " + surprise.toFixed(4) + ".";
+      readout.clear();
+    };
+
+    box.append(caption("The start of the training text. Pick a token: the model saw it and had to guess the next one. Under each, how surprised it was."), row.node, line,
+      caption("What it expected: " + V + " probabilities. The light bar is the token that really came."), chart.svg, readout.node,
+      caption("From that probability to a surprise: minus its logarithm"), curve.svg, reading.node,
+      note("Sure and right costs nothing. The smaller the probability of the right token, the faster the surprise grows. The dashed lines mark a model with no idea: one in " +
+        V + " for every token, a surprise of " + noIdea.toFixed(2) + "."),
+      heading("The loss is the average of the " + T + " surprises: ", total),
+      caption("What that number means"), levels,
+      note("Training has one aim: to bring this number down. Our model sees only the last token for now, so over the whole text it cannot get below " + data.levels.at(-1)[1].toFixed(3) + "."),
+      ...(temperature === 1 ? [] : [note("The loss is always measured at temperature 1, so nothing here follows the slider in softmax.")]),
+      note("In the drawing, the outlined bar is the token that really came. The block of the loss holds a strand for each of the " + T + " surprises, and their average."),
+      verdict("loss", data.checks, ([seen, came, want]) =>
+        Math.abs(seen.reduce((sum, id, t) => sum + surpriseAt(scoresAfter([id]), came[t]), 0) / seen.length - want) < 1e-4));
+    update();
   },
 
   next(data, box) {

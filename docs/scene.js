@@ -104,7 +104,7 @@ redraw.push((pos) => {
 
 // The far one carries the blame back during training: the loop that learns.
 const RAIL = [FRONT + 1.6, FRONT + 1.9];
-const LOSS = 1.4;                              // the block of the loss stands this far past the probabilities, so that it does not hide them
+const LOSS = 2.3;                              // the block of the loss stands this far past the probabilities, so that it does not hide their front bar
 track("backprop", RAIL, (pos) => middle(pos, "probabilities") + LOSS - 0.6, (pos) => middle(pos, "embedding") + 0.7,
   (a, b) => [[b, RAIL[0]], [a, RAIL[0]], [a, RAIL[1]], [b, RAIL[1]]]);
 
@@ -121,7 +121,7 @@ function fill(slice, id, box, nth) {
   const lamp = { id, strands, ends, move: null, light() {
     const held = HOLDS[id](BUILT[id], nth), { move, place, ...pictures } = glass(held, box);
     lamp.move = move;
-    for (const node of [strands, ends, rim]) node.classList.toggle("is-drawn", !!held.drawn);
+    for (const node of [strands, ends, rim]) node.classList.toggle("is-marked", !!held.marked);
     for (const [image, canvas] of [[strands, pictures.strands], [ends, pictures.ends]]) {
       for (const key in place) image.setAttribute(key, place[key]);
       canvas.toBlob((blob) => {
@@ -198,13 +198,12 @@ LINE.forEach(([id, thick, height], i) => {
   redraw.push((pos) => slice.setAttribute("transform", "translate(" + pt(pos[i][0], 0, 0) + ")"));
 });
 
-// A block standing on the far path, level with one of the slices.
+// A block standing on the far path, level with one of the slices. Drawn once, like a slice, and then only moved.
 function stand(id, level, half, height, past = 0) {
-  const box = makeBox(instance(id));
-  redraw.push((pos) => {
-    const x = middle(pos, level) + past;
-    setBox(box, x - half, x + half, FRONT + 1.35, FRONT + 2.15, 0, height);
-  });
+  const slice = el("g", {}, instance(id)), box = { thick: 2 * half, height, back: FRONT + 1.35, front: FRONT + 2.15 };
+  setBox(makeBox(slice), 0, box.thick, box.back, box.front, 0, height);
+  if (BUILT[id] && typeof HOLDS !== "undefined" && HOLDS[id]) fill(slice, id, box, 0);
+  redraw.push((pos) => slice.setAttribute("transform", "translate(" + pt(middle(pos, level) + past - half, 0, 0) + ")"));
 }
 stand("optimizer", "embedding", 0.7, 1.0);
 stand("loss", "probabilities", 0.6, 0.8, LOSS);
@@ -249,12 +248,15 @@ function aim() {
   };
   const whole = grow(WHOLE, 0);
   const spots = LINE.map((slice, i) => i).filter((i) => active && LINE[i][0] === active.id);
-  if (!spots.length) return whole;             // nothing is chosen, or the part is not a block on the line
-  const pos = positions(target, roomy);
+  const pos = positions(target, roomy), bars = LINE.findIndex(([id]) => id === "probabilities");
+  // Two parts are seen together with the bars they work on: the corners of what must be in view, and the air round it.
+  const scene = {
+    next: () => [corners(pos[bars][0], pos[bars + 1][1], BACK, LOOP[1], 0, 3.1), 28],                  // with room for the arm over them
+    loss: () => [corners(pos[bars][0], middle(pos, "probabilities") + LOSS + 0.6, BACK, FRONT + 2.15, 0, 2.6), 28],
+  }[active?.id];
+  if (!scene && !spots.length) return whole;   // nothing is chosen, or the part is not a block on the line
   const seen = spots.filter((i) => pictured.includes(i));                    // its built slices, when it has some
-  const box = grow(active.id === "next"
-    ? around(corners(pos[spots[0] - 1][0], pos[spots[0]][1], BACK, LOOP[1], 0, 3.1), 28)    // with the bars before it, and room for the arm over them
-    : around((seen.length ? seen : spots).flatMap((i) => corners(...pos[i], BACK, FRONT, 0, LINE[i][2])), 70), whole[2] / CLOSE);
+  const box = grow(around(...(scene ? scene() : [(seen.length ? seen : spots).flatMap((i) => corners(...pos[i], BACK, FRONT, 0, LINE[i][2])), 70])), whole[2] / CLOSE);
   if (box[2] >= whole[2]) return whole;
   // not past the edges of the whole view: at the ends of the plate the part is off the middle, with no empty space beside it
   box[0] = Math.min(Math.max(box[0], whole[0]), whole[0] + whole[2] - box[2]);
@@ -389,12 +391,12 @@ function select(id) {
   if (active !== before) {                     // light sets out through the part that was just chosen
     running = [active?.id];
     beam = 0;
-    if (before?.id === "next") {               // its bars showed another text, and the arm may still have been busy
+    if (before?.id === "next") {               // the arm may still have been busy
       fetching = 1;
       fetched = last;
-      light("probabilities");
       light("next");
     }
+    if (before?.id === "next" || [before?.id, active?.id].includes("loss")) light("probabilities");   // for those two its bars show other tokens
   }
   fig.classList.toggle("has-active", !!active);
   for (const node of pieces()) node.classList.toggle("is-active", !!active && node.dataset.part === active.id);
