@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from prepare import DATA
+from train import evaluate
 from wgpt.embedding import Embedding
 from wgpt.linear import Linear
 from wgpt.loss import CrossEntropyLoss
@@ -89,7 +90,7 @@ scores = rounded(logits, 6)                                                # the
 # ---- the loss: how surprised the model is by the token that really came next ----
 loss = CrossEntropyLoss()
 measure = lambda text: float(loss.forward(model.forward(text[None, :-1]), text[None, 1:]))    # every token but the last is seen, every token but the first is an answer
-held = float(np.mean([measure(valid[i:i + 10_001]) for i in range(0, 200_000, 10_000)]))      # on text it will never train on, in runs of 10,000 tokens
+held = evaluate(model, valid)                                               # on text it will never train on: the same measurement the training run makes
 pairs = follows(train, config.vocab_size)
 
 # ---- backprop: the blame on every number of the model, for the example ----

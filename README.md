@@ -11,6 +11,7 @@ Open `docs/index.html` in a browser, or visit https://walid-idrissi-labs.github.
 
 ```
 uv run python prepare.py    # downloads 200 MB of stories into data/ and cleans them
+uv run python train.py      # trains the model: 10,000 steps, about a minute and a half, kept in checkpoints/
 uv run pytest               # runs the checks
 ```
 
