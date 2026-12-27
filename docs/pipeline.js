@@ -1,6 +1,8 @@
 // The parts of the model, in the order text passes through them.
 // `takes` names the data part that a part is made from, and `gives` the one that an operation writes.
 
+const LEARNED = ["unembedding", "embedding"];    // the parts with numbers to learn, in the order the blame reaches them
+
 const PARTS = [
   { id: "text", name: "text", kind: "data",
     line: "the text going in",
@@ -62,12 +64,11 @@ const PARTS = [
     line: "how wrong the guess was",
     about: "During training we know the real next token. The loss is a single number saying how surprised the model was to see it." },
 
-  { id: "backprop", name: "backprop", kind: "training", takes: "loss",
-    blames: ["unembedding", "embedding"],        // the parts with numbers to learn, in the order the blame reaches them
+  { id: "backprop", name: "backprop", kind: "training", takes: "loss", learns: LEARNED,
     line: "traces the blame backwards",
     about: "Works backwards through every part to find how much each number in the model contributed to the loss." },
 
-  { id: "optimizer", name: "optimizer", kind: "training",
+  { id: "optimizer", name: "optimizer", kind: "training", takes: "backprop", learns: LEARNED,
     line: "nudges every number a little",
     about: "Moves every number in the model a small step in the direction that lowers the loss. Repeated many thousands of times, that is all learning is." },
 ];

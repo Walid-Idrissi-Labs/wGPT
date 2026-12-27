@@ -31,6 +31,10 @@ class GPT:
         grad = self.unembedding.backward(grad)  # (B, T, C)
         self.embedding.backward(grad)
 
+    def parameters(self):
+        """The tables of numbers the model learns, as (layer, name) pairs. The blame on layer.weight is kept in layer.weight_grad."""
+        return [(self.embedding, "weight"), (self.unembedding, "weight"), (self.unembedding, "bias")]
+
     def generate(self, ids, count, rng, temperature=1.0):
         """Write on: token ids (T,) -> up to (T + count,), shorter if END is drawn. Every new token is added to the text before the next one is drawn."""
         #the count serves as the limit, but typically we count on the gpt to generate an END token 

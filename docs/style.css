@@ -847,6 +847,7 @@ select {
 .curve .line { fill: none; stroke: var(--ink-2); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
 .curve .dot { fill: rgb(51, 140, 237); fill-opacity: 0.5; }
 .curve .ring { fill: none; stroke: var(--accent-hi); stroke-width: 1.5; }
+.curve .bar-label { paint-order: stroke; stroke: var(--page); stroke-width: 4px; }   /* a dark edge round the words: a line behind them does not run through them */
 .curve .spot { fill: var(--ink); }
 
 .levels { max-width: 420px; }

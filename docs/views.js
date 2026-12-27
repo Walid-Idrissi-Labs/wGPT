@@ -266,6 +266,33 @@ const tokenRow = (ids, onPick) => {
   return { node, mark };
 };
 
+// A row of buttons. Each is given as its words and what a click does.
+const actionRow = (...pairs) => {
+  const node = document.createElement("div");
+  node.className = "actions";
+  const buttons = pairs.map(([words, onClick]) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = words;
+    b.addEventListener("click", onClick);
+    node.append(b);
+    return b;
+  });
+  return { node, buttons };
+};
+
+// A slider that moves in powers of ten, so that tiny values get as much room as large ones. onInput gets the value, rounded to two digits.
+const powerSlider = (label, lowest, highest, value, sides, onInput, onChange) => {
+  const slider = document.createElement("input"), ends = document.createElement("div");
+  Object.assign(slider, { type: "range", min: lowest, max: highest, step: 0.01, value: Math.log10(value) });
+  slider.setAttribute("aria-label", label);
+  ends.className = "range-ends";
+  for (const words of sides) ends.appendChild(document.createElement("span")).textContent = words;
+  slider.addEventListener("input", () => onInput(Number((10 ** slider.value).toPrecision(2))));
+  slider.addEventListener("change", onChange);
+  return { slider, ends };
+};
+
 // Thin vertical bars on a common zero line, between lo and hi. draw() can also move hi. A dashed line can mark one value.
 const barChart = (count, lo, hi, format, marked) => {
   const GUTTER = 44, PX = 6, TOP = 16, PLOT = 140;
@@ -439,23 +466,113 @@ const answer = (t = chosen) => {
 
 // ---- backprop: the blame on every number, worked back from the loss ----
 
-// The same steps as the backward methods in Python, for the whole example at once.
-let worked = null;                               // kept once it is worked out: nothing it depends on changes on the page
-const blame = () => {
-  if (worked) return worked;
-  const { table } = DATA.embedding, { weight } = DATA.unembedding, ids = DATA.logits.tokens, T = ids.length;
-  const sum = (a, by) => a.reduce((total, v, i) => total + v * by(i), 0);
-  // the loss, (T, V): the probability, minus 1 for the token that really came, shared over the positions
-  const scores = ids.map((_, t) => { const { chances, token } = answer(t); return chances.map((p, j) => (p - (j === token ? 1 : 0)) / T); });
-  // the unembedding: its biases (V,), its weights (C, V), and what it passes back, (T, C)
-  const columns = scores[0].map((_, j) => scores.map((row) => row[j]));
-  const bias = columns.map((column) => sum(column, () => 1));
-  const weights = weight.map((_, c) => columns.map((column) => sum(column, (t) => table[ids[t]][c])));
-  const vectors = scores.map((row) => weight.map((out) => sum(row, (j) => out[j])));
-  // the embedding, (V, C): each row gets what arrived where its token stood
-  const rows = table.map((row) => row.map(() => 0));
-  ids.forEach((id, t) => vectors[t].forEach((v, c) => { rows[id][c] += v; }));
-  return worked = { scores, bias, weights, rows, scale: Math.max(...[weights, rows].flat(2).map(Math.abs)) };
+// The model as it was exported: its three tables of numbers to learn.
+const MODEL = typeof DATA === "undefined" ? null : { table: DATA.embedding.table, weight: DATA.unembedding.weight, bias: DATA.unembedding.bias };
+
+// The same steps as the forward and backward methods in Python, for the whole example at once, on a model given as its three tables.
+// Plain loops: the optimizer runs this at every step it takes.
+const blameOf = ({ table, weight, bias }) => {
+  const ids = DATA.logits.tokens, targets = DATA.loss.targets, T = ids.length, V = bias.length, C = weight.length;
+  const zeros = (rows, cols) => Array.from({ length: rows }, () => new Array(cols).fill(0));
+  const found = { loss: 0, chances: [], scores: [], bias: new Array(V).fill(0), weights: zeros(C, V), rows: zeros(table.length, C) };
+  for (let t = 0; t < T; t++) {
+    const x = table[ids[t]], out = bias.slice(), back = found.rows[ids[t]];
+    for (let c = 0; c < C; c++) for (let j = 0; j < V; j++) out[j] += x[c] * weight[c][j];      // forward: the vector of the token, times the weights, plus the bias
+    const { moved, total, chances } = softmax(out, 1), grad = chances.slice();
+    found.loss += (Math.log(total) - moved[targets[t]]) / T;                                   // its surprise at the token that really came
+    grad[targets[t]] -= 1;                                                                    // the loss: the probability, minus 1 for that token,
+    for (let j = 0; j < V; j++) {
+      const g = grad[j] /= T;                                                                 // shared over the positions
+      found.bias[j] += g;                                                                     // the unembedding: its biases, its weights,
+      for (let c = 0; c < C; c++) {
+        found.weights[c][j] += x[c] * g;
+        back[c] += weight[c][j] * g;                                                          // and what it passes back. The embedding puts that in the row of the token
+      }
+    }
+    found.chances.push(chances);
+    found.scores.push(grad);
+  }
+  return found;
+};
+// the blame on the model as it was exported, with the strongest blame on a table as `scale`. Kept: that model never changes on the page
+let worked = null;
+const blame = () => worked ??= ((found) => ({ ...found, scale: Math.max(...[found.weights, found.rows].flat(2).map(Math.abs)) }))(blameOf(MODEL));
+
+// ---- the optimizer: a copy of the model that takes real steps on the example ----
+
+const BLOWN = 1e6;                               // a loss this high will not come down again: the steps were too big
+let stepSize = 1;                                // where the visitor left the slider of the optimizer
+let practice = null;                             // the copy: its tables, how many steps it has taken, the loss after each, and its blame now
+const copyOf = ({ table, weight, bias }) => ({ table: table.map((row) => row.slice()), weight: weight.map((row) => row.slice()), bias: bias.slice() });
+// One step, like SGD.step in Python: every number minus the step size times its blame.
+const stepOn = (model, found, size) => {
+  model.bias.forEach((_, j) => { model.bias[j] -= size * found.bias[j]; });
+  model.weight.forEach((row, c) => row.forEach((_, j) => { row[j] -= size * found.weights[c][j]; }));
+  model.table.forEach((row, v) => row.forEach((_, c) => { row[c] -= size * found.rows[v][c]; }));
+};
+const startPractice = () => { practice = { model: copyOf(MODEL), taken: 0, now: blame(), path: [blame().loss] }; };
+const practiceStep = () => {
+  stepOn(practice.model, practice.now, stepSize);
+  practice.now = blameOf(practice.model);
+  practice.taken++;
+  practice.path.push(practice.now.loss);
+};
+// The loss on the example after some steps of one size, from the model as it was exported. Kept: the answer is always the same
+const lossesAfter = new Map();
+const lossAfter = (size, steps) => {
+  const key = size + " " + steps;
+  if (!lossesAfter.has(key)) {
+    const model = copyOf(MODEL);
+    let found = blame();
+    for (let n = 0; n < steps; n++) { stepOn(model, found, size); found = blameOf(model); }
+    lossesAfter.set(key, found.loss);
+  }
+  return lossesAfter.get(key);
+};
+
+// A line through some points in a box: up from 0 to top, and across as far as the points say. Dashed lines mark some heights.
+// A line that climbs out of the box leaves through its top. One point has a ring round it and words beside it.
+const lineChart = (top, marks) => {
+  const W = 566, LEFT = 44, TOP = 16, WIDE = W - LEFT - 12, TALL = 132;
+  const y = (v) => TOP + (1 - (v <= top ? v : top) / top) * TALL, at = (x, v) => (LEFT + x * WIDE).toFixed(1) + " " + y(v).toFixed(1);
+  const svg = svgNode("svg", { class: "bars curve", viewBox: "0 0 " + W + " " + (TOP + TALL + 24), role: "img", style: "cursor: auto" });     // nothing to point at here
+  const add = (tag, attrs, words) => {
+    const node = svgNode(tag, attrs);
+    if (words !== undefined) node.textContent = words;
+    svg.append(node);
+    return node;
+  };
+  for (const v of [0, ...marks]) {
+    add("line", { class: v ? "tick-line is-mark" : "tick-line is-zero", x1: LEFT, x2: LEFT + WIDE, y1: y(v), y2: y(v) });
+    add("text", { class: "tick", x: LEFT - 6, y: y(v) }, v ? v.toFixed(2) : "0");
+  }
+  const across = add("g", {}), line = add("path", { class: "line" }), ring = add("circle", { class: "ring", r: 7 }), tag = add("text", { class: "bar-label" });
+  // points: [how far across, from 0 to 1, and how high]. ticks: [how far across, the words under it]. marked: [across, high, the words beside it]
+  const draw = (points, ticks, [far, high, words]) => {
+    let d = "", pen = false;                     // pen: the last point was inside the box, so the line is being drawn
+    points.forEach(([x, v], i) => {
+      const inside = v <= top, [x0, v0] = points[i - 1] || [];
+      // between a point inside and a point outside, the line meets the top edge here
+      const edge = i && inside !== pen && Number.isFinite(v + v0) ? at(x0 + (x - x0) * (top - v0) / (v - v0), top) : "";
+      if (inside) d += (pen ? "L" : edge ? "M" + edge + "L" : "M") + at(x, v);
+      else if (pen && edge) d += "L" + edge;
+      pen = inside;
+    });
+    line.setAttribute("d", d);
+    across.replaceChildren(...ticks.map(([x, text]) => {
+      const tick = svgNode("text", { class: "tick", x: LEFT + x * WIDE, y: y(0) + 14, style: "text-anchor: " + (x < 1 ? "middle" : "end") });     // the last one ends at the edge
+      tick.textContent = text;
+      return tick;
+    }));
+    const [cx, cy] = at(far, high).split(" ").map(Number);
+    ring.setAttribute("cx", cx);
+    ring.setAttribute("cy", cy);
+    tag.setAttribute("x", cx + (far > 0.6 ? -12 : 12));        // the words stand on the side where there is room
+    tag.setAttribute("y", Math.max(cy - 10, 10));
+    tag.style.textAnchor = far > 0.6 ? "end" : "start";
+    tag.textContent = words;
+  };
+  return { svg, draw };
 };
 
 // Blame as a colour: red below zero, blue above, and dark at zero, so that it stands out where it lands. The square root lets weak blame show.
@@ -553,6 +670,9 @@ const heading = (text, ...nodes) => {
   return p;
 };
 
+// the names of some parts as links, with commas between them
+const partLinks = (ids) => ids.flatMap((id, i) => [i ? ", " : "", partLink(id)]);
+
 // where a part sits in the flow: what comes in and what goes out, or who makes and who reads it
 const flow = (part, box) => {
   if (part.takes && part.gives) {
@@ -566,8 +686,10 @@ const flow = (part, box) => {
   } else if (part.id === "loss") {
     box.append(heading("Reads: ", partLink("probabilities")), heading("Read by: ", partLink("backprop"), DATA.backprop ? "" : " (not built yet)"));
   } else if (part.id === "backprop") {
-    box.append(heading("Starts from: ", partLink("loss")), heading("Finds the blame in: ", ...part.blames.flatMap((id, i) => [i ? ", " : "", partLink(id)])),
+    box.append(heading("Starts from: ", partLink("loss")), heading("Finds the blame in: ", ...partLinks(part.learns)),
       heading("Read by: ", partLink("optimizer"), DATA.optimizer ? "" : " (not built yet)"));
+  } else if (part.id === "optimizer") {
+    box.append(heading("Reads: ", partLink("backprop")), heading("Moves the numbers of: ", ...partLinks(part.learns)));
   } else if (part.kind === "data") {
     const maker = PARTS.find((p) => p.gives === part.id);
     if (maker) box.append(heading("Made by: ", partLink(maker.id)));
@@ -933,27 +1055,11 @@ const VIEWS = {
 
     const row = tokenRow(ids, (t) => { choose(t); update(); });
 
-    // the slider moves in powers of ten, so that the tiny temperatures get as much room as the large ones
-    const slider = document.createElement("input");
-    slider.type = "range";
-    slider.min = -3;
-    slider.max = 0.3;
-    slider.step = 0.01;
-    slider.value = Math.log10(temperature);
-    slider.setAttribute("aria-label", "Temperature");
     const reading = document.createElement("b");
-    const ends = document.createElement("div");
-    ends.className = "range-ends";
-    for (const text of ["plays it safe", "adventurous"]) {
-      const span = document.createElement("span");
-      span.textContent = text;
-      ends.appendChild(span);
-    }
-    slider.addEventListener("input", () => {
-      temperature = Number((10 ** slider.value).toPrecision(2));
+    const { slider, ends } = powerSlider("Temperature", -3, 0.3, temperature, ["plays it safe", "adventurous"], (value) => {
+      temperature = value;
       update();
-    });
-    slider.addEventListener("change", () => {                             // the rest of the page follows once the slider is let go
+    }, () => {                                                             // the rest of the page follows once the slider is let go
       document.querySelector("#panel-flow .chip:last-child").replaceWith(CHIP.probabilities());
       relight("softmax", "probabilities");
     });
@@ -1103,12 +1209,7 @@ const VIEWS = {
     const ids = DATA.logits.tokens, T = ids.length, { scores, bias, weights, rows, scale } = blame(), V = bias.length, C = weights.length;
     const small = (v) => signed(v, 2), write = (v) => signed(v, 5), lowest = (values) => -roundTop(-Math.min(...values));
 
-    const again = document.createElement("button"), buttons = document.createElement("div");
-    buttons.className = "actions";
-    again.type = "button";
-    again.textContent = "Send the blame back again";
-    again.addEventListener("click", sendBlame);
-    buttons.append(again);
+    const buttons = actionRow(["Send the blame back again", () => sendBlame()]).node;
 
     const row = tokenRow(ids, (t) => { choose(t); update(); });
     const line = note("");
@@ -1165,6 +1266,98 @@ const VIEWS = {
     update();
   },
 
+  optimizer(data, box) {
+    const ids = DATA.logits.tokens, targets = DATA.loss.targets, T = ids.length, V = DATA.tokenizer.tokens.length, MANY = 100, TAKE_MANY = "Take " + MANY + " steps";
+    const start = blame().loss, often = blame().bias.indexOf(Math.min(...blame().bias));       // the token that came most often: its bias is blamed most
+    if (!practice) startPractice();
+    const blown = () => !(practice.now.loss < BLOWN);
+
+    // the step size, and what a first step of that size does to the loss
+    const reading = document.createElement("b"), first = note(""), one = note("");
+    const { slider, ends } = powerSlider("Step size", -1, 2, stepSize, ["small steps", "big steps"], (value) => { stepSize = value; sized(); }, () => relight("optimizer"));
+    const across = (size) => (Math.log10(size) + 1) / 3;                   // the sizes run from 0.1 to 100, in powers of ten
+    const sizes = Array.from({ length: 25 }, (_, i) => 10 ** (i / 8 - 1));
+    const curve = lineChart(8, [start]);
+    const sized = () => {
+      const after = lossAfter(stepSize, 1), now = practice.model.bias[often], blamed = practice.now.bias[often];
+      const losses = sizes.map((size) => lossAfter(size, 1)), best = sizes[losses.indexOf(Math.min(...losses))];
+      reading.textContent = stepSize;
+      slider.setAttribute("aria-valuetext", stepSize);
+      curve.draw(sizes.map((size, i) => [across(size), losses[i]]), [0.1, 1, 10, 100].map((size) => [across(size), String(size)]), [across(stepSize), after, after.toFixed(2)]);
+      curve.svg.setAttribute("aria-label", "The loss after a first step, by the size of the step, from 0.1 to 100. It is lowest near size " + Number(best.toPrecision(2)) + ". At size " +
+        stepSize + " it is " + after.toFixed(2) + "; before the step it was " + start.toFixed(2) + ".");
+      first.textContent = "A first step of size " + stepSize + " takes the loss from " + start.toFixed(4) + " to " + after.toFixed(4) + "." +
+        (after > start ? " That is worse than before: the step was too big." : "");
+      one.textContent = blown() ? "" : "Every number moves by the step size times its blame, the other way. Take the bias of " + tokenName(often) + ": its blame is now " +
+        signed(blamed, 4) + ", so a step of size " + stepSize + " moves it from " + signed(now, 4) + " to " + signed(now - stepSize * blamed, 4) + ".";
+    };
+
+    // the copy at work: its loss step by step, and what it expects after the picked token
+    const path = lineChart(5, [start, data.least]), status = note(""), expects = note("");
+    const row = tokenRow(ids, (t) => { choose(t); show(); });
+    const chart = chanceChart(V, 1 / V), readout = cellReadout("Point at a bar to read its probability.");
+    pointAt(chart, readout, (j) => readout.show(percent(practice.now.chances[chosen][j]), " is what the copy gives " + tokenName(j) + " after " + tokenName(ids[chosen])));
+    const show = () => {
+      const { taken, now } = practice, wide = Math.max(20, taken), steps = taken.toLocaleString("en-US") + (taken === 1 ? " step" : " steps");
+      const chances = now.chances[chosen], token = targets[chosen], name = tokenName(ids[chosen]);
+      const kinds = new Set(targets.filter((_, t) => ids[t] === ids[chosen])).size;            // how many different tokens follow the picked one in the example
+      const high = Math.round(now.loss).toLocaleString("en-US");                              // a loss that has blown up, in whole numbers
+      path.draw(practice.path.map((loss, n) => [n / wide, loss]), [[0, "0"], [1, wide.toLocaleString("en-US") + " steps"]], [taken / wide, now.loss, blown() ? high : now.loss.toFixed(2)]);
+      path.svg.setAttribute("aria-label", "The loss of the copy after each step. " + (blown() ? "It has blown up to " + high + "." : "After " + steps + " it is " + now.loss.toFixed(2) + "."));
+      status.textContent = blown() ? "After " + steps + " the loss has blown up to " + high + ": the steps were too big. Start over with a smaller size."
+        : (taken ? "After " + steps + " the loss is " : "No step taken yet. The loss on these " + T + " tokens is ") + now.loss.toFixed(4) + "." +
+          (now.loss - data.least < 0.005 ? " That is as low as this model can get on these tokens." : "");
+      row.mark(chosen);
+      chart.draw(chances, roundTop(Math.max(...chances)), token);
+      chart.label(token, glyph(token));
+      chart.svg.setAttribute("aria-label", "The " + V + " probabilities of the copy after " + name + ". The token that really came, " + tokenName(token) + ", gets " + percent(chances[token]) + ".");
+      expects.textContent = "After " + name + " (token " + (chosen + 1) + " of " + T + ") really came " + tokenName(token) + ". The copy now gives it " + percent(chances[token]) + "." +
+        (kinds > 1 ? " In these " + T + " tokens, " + kinds + " different tokens follow " + name + ". The model sees only " + name + ", so the best it can do is share its bets among them." : "");
+      readout.clear();
+      sized();
+    };
+
+    let left = 0;                                    // how many steps are still to come in one go
+    const run = () => {
+      if (left > 0 && row.node.isConnected && !blown()) {      // the visitor may have gone to another part
+        for (let n = still ? left : 2; n > 0 && left > 0 && !blown(); n--, left--) practiceStep();
+        show();
+        setTimeout(run, 30);
+      } else {
+        left = 0;
+        many.textContent = TAKE_MANY;
+        if (row.node.isConnected && practice.taken) sendBlame();       // the drawing follows once the steps are taken. None are, after Start over
+      }
+    };
+    const { node: buttons, buttons: [, many] } = actionRow(["Take a step", () => {
+      if (left > 0 || blown()) return;
+      practiceStep();
+      show();
+      sendBlame();
+    }], [TAKE_MANY, () => {
+      if (left > 0) { left = 0; return; }            // the button says Stop while the steps are taken
+      if (blown()) return;
+      left = MANY;
+      many.textContent = "Stop";
+      run();
+    }], ["Start over", () => {
+      left = 0;
+      startPractice();
+      show();
+      relight(...LEARNED);
+    }]);
+
+    box.append(heading("Step size: ", reading), slider, ends,
+      caption("The first step, by its size"), curve.svg, first, one,
+      caption("Real steps, on a copy of the model"), buttons, path.svg, status,
+      caption("Pick a token: what the copy expects after it now. The light bar is the token that really came."), row.node, chart.svg, readout.node, expects,
+      note("The dashed lines are the loss before any step, and " + data.least.toFixed(2) + ", the least this model can reach on these " + T + " tokens."),
+      note("This is learning " + T + " tokens by heart, which is not learning English. For that, every step must see fresh text: that is the training loop, the next thing to build."),
+      note("The other parts of the page still show the model as it was. In the drawing, the blocks of the unembedding and the embedding show the copy while the optimizer is chosen, and its own block shows the step size."),
+      verdict("optimizer", data.checks, ([size, steps, want]) => Math.abs(lossAfter(size, steps) - want) < 5e-4));
+    show();
+  },
+
   next(data, box) {
     const V = DATA.tokenizer.tokens.length, MANY = 50, WRITE = "Write up to " + MANY + " more";
     if (last.temperature !== temperature) {          // softmax was changed since: the same point falls on a ruler with other pieces
@@ -1199,16 +1392,6 @@ const VIEWS = {
       readout.clear();
     };
 
-    const buttons = document.createElement("div");
-    buttons.className = "actions";
-    const button = (text, onClick) => {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.textContent = text;
-      b.addEventListener("click", onClick);
-      buttons.append(b);
-      return b;
-    };
     let left = 0;                                    // how many tokens are still to come in one go
     const once = (draw) => {
       left = 0;
@@ -1228,14 +1411,12 @@ const VIEWS = {
         many.textContent = WRITE;
       }
     };
-    button("Draw the next token", () => once(drawToken));
-    const many = button(WRITE, () => {
+    const { node: buttons, buttons: [, many] } = actionRow(["Draw the next token", () => once(drawToken)], [WRITE, () => {
       if (left > 0) { left = 0; return; }            // the button says Stop while the model writes
       left = MANY;
       many.textContent = "Stop";
       writeOn();
-    });
-    button("Start over", () => once(() => { story.replaceChildren(mark); startOver(); }));
+    }], ["Start over", () => once(() => { story.replaceChildren(mark); startOver(); })]);
 
     strip.svg.addEventListener("pointermove", (e) => {
       const j = strip.tokenAt(e);

@@ -10,6 +10,8 @@ const numbersOf = (rows, cols, scale, value) => {
   const colour = colourScale(scale);
   return { rows, cols, colour: (r, c) => colour(value(r, c)) };
 };
+// the same for a table that lies the way it is shown
+const numbersIn = (table, scale) => numbersOf(table.length, table[0].length, scale, (r, c) => table[r][c]);
 
 // The blame on a table, for while backprop is chosen. A strand stands for a patch of the table, tall and wide, and takes
 // the strongest blame in it, so that none is lost between the strands.
@@ -20,6 +22,8 @@ const blameOn = (table, tall, wide) => {
   return { rows, cols, colour: (r, c) => colours[r][c], marked: true };
 };
 
+// A block with numbers to learn shows one of three things, see showing() in scene.js: its own numbers, the blame on them, or the optimizer's copy
+// of them. The copy keeps the colours of the own numbers, so a number that has grown past them shows at full colour.
 // HOLDS[id](data) gives a grid of strands: their colours, and maybe the sign at the end of each. Or it gives words to set into the glass,
 // or a single letter, or for one of a row of bars, how far it is filled with light.
 const HOLDS = {
@@ -35,10 +39,10 @@ const HOLDS = {
     const ids = exampleIds(), most = DATA.tokenizer.tokens.length - 1;
     return { rows: 1, cols: ids.length, colour: (r, c) => rgb(LAMP.map((v) => Math.round(v * (0.15 + 0.85 * ids[c] / most)))) };
   },
-  // the tables and the grids, the same way round as in their views. blaming: show the blame on the numbers instead
-  embedding: (data, nth, blaming) => blaming ? blameOn(blame().rows, 4, 3) : numbersOf(data.table.length, data.table[0].length, data.scale, (r, c) => data.table[r][c]),
+  // the tables and the grids, the same way round as in their views
+  embedding: (data, nth, shown) => shown === "blame" ? blameOn(blame().rows, 4, 3) : numbersIn(shown === "copy" ? practice.model.table : data.table, data.scale),
   vectors: (data) => numbersOf(data.table[0].length, data.table.length, data.scale, (r, c) => data.table[c][r]),
-  unembedding: (data, nth, blaming) => blaming ? blameOn(blame().weights, 3, 3) : numbersOf(data.weight.length, data.weight[0].length, data.scale, (r, c) => data.weight[r][c]),
+  unembedding: (data, nth, shown) => shown === "blame" ? blameOn(blame().weights, 3, 3) : numbersIn(shown === "copy" ? practice.model.weight : data.weight, data.scale),
   logits: (data) => numbersOf(data.table[0].length, data.table.length, data.scale, (r, c) => data.table[c][r]),
   // A strand goes in with the colour of a score and comes out as a probability, the brighter the likelier. It stands for three
   // neighbouring tokens: the best of their scores goes in, and what comes out is the probability that it is one of them.
@@ -60,10 +64,12 @@ const HOLDS = {
   },
   // The average surprise over the example. A strand for each surprise runs into it: as bright as it is great, full for a model with no idea.
   // For backprop it is marked, because the blame sets out from it.
-  loss(data, nth, blaming) {
+  loss(data, nth, shown) {
     const surprises = exampleIds().map((_, t) => answer(t).surprise), noIdea = Math.log(DATA.tokenizer.tokens.length);
-    return { letter: (surprises.reduce((a, b) => a + b, 0) / surprises.length).toFixed(2), fed: surprises.map((s) => Math.min(1, s / noIdea)), marked: blaming };
+    return { letter: (surprises.reduce((a, b) => a + b, 0) / surprises.length).toFixed(2), fed: surprises.map((s) => Math.min(1, s / noIdea)), marked: shown === "blame" };
   },
+  // its one setting: the size of a step
+  optimizer: () => ({ letter: String(stepSize) }),
   // the token the arm has put there
   next: () => ({ letter: glyph(fetched.token) }),
 };

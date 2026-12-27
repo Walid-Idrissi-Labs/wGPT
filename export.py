@@ -14,6 +14,7 @@ from wgpt.embedding import Embedding
 from wgpt.linear import Linear
 from wgpt.loss import CrossEntropyLoss
 from wgpt.model import GPT, Config
+from wgpt.optimizer import SGD
 from wgpt.softmax import softmax
 from wgpt.tokenizer import UNKNOWN, Tokenizer
 
@@ -95,12 +96,20 @@ pairs = follows(train, config.vocab_size)
 ids, targets = train[None, :EXAMPLE], train[None, 1:EXAMPLE + 1]           # one text, and the same text one token further on
 before = loss.forward(model.forward(ids), targets)
 model.backward(loss.backward())
-stepped = GPT(config, np.random.default_rng(SEED))                         # the same model again, moved one step against its blame
-stepped.embedding.weight -= embedding.weight_grad
-stepped.unembedding.weight -= unembedding.weight_grad
-stepped.unembedding.bias -= unembedding.bias_grad
-after = loss.forward(stepped.forward(ids), targets)
-size = embedding.weight.size + unembedding.weight.size + unembedding.bias.size
+size = sum(getattr(layer, name).size for layer, name in model.parameters())
+
+
+# ---- the optimizer: real steps on the example ----
+def loss_after(rate, steps):
+    """The loss on the example after so many steps of this size, starting from the untrained model."""
+    trial = GPT(config, np.random.default_rng(SEED))
+    optimizer = SGD(trial.parameters(), rate)
+    for _ in range(steps):
+        loss.forward(trial.forward(ids), targets)
+        trial.backward(loss.backward())
+        optimizer.step()
+    return float(loss.forward(trial.forward(ids), targets))
+
 
 page = {
     "text": {
@@ -225,11 +234,22 @@ page = {
             ["runs of the model to find it by trying", f"{2 * size:,}"],   # each number nudged up once and down once
             ["rows of the embedding table with any blame", f"{int(embedding.weight_grad.any(axis=1).sum())} of {config.vocab_size}"],
         ],
-        "step": [round(float(before), 4), round(float(after), 4)],         # the loss on the example now, and after that one step
+        "step": [round(float(before), 4), round(loss_after(1, 1), 4)],       # the loss on the example now, and after one step of size 1
         # the page works the blame out itself. It must agree on all biases, on the weights of one token and on the row of another
         "checks": [["bias", 0, rounded(unembedding.bias_grad, 6)],
                    ["weights", int(targets[0, 1]), rounded(unembedding.weight_grad[:, targets[0, 1]], 6)],
                    ["rows", int(ids[0, 1]), rounded(embedding.weight_grad[ids[0, 1]], 6)]],
+    },
+    "optimizer": {
+        "code": link(SGD),
+        "facts": [
+            ["numbers it moves in one step", f"{size:,}"],
+            ["its only setting", "the step size"],
+            ["numbers of its own to learn", "0"],
+        ],
+        "least": round(surprise(follows(train[:EXAMPLE + 1], config.vocab_size)), 4),      # the least this model can reach on the example: it sees one token
+        # the page takes real steps with a copy of the model. It must land where ours does: the step size, how many steps, the loss after them
+        "checks": [[rate, steps, round(loss_after(rate, steps), 6)] for rate, steps in [(1, 1), (20, 1), (50, 1), (1, 10)]],
     },
     "next": {
         "code": link(GPT.generate),

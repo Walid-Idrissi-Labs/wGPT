@@ -116,7 +116,7 @@ redraw.push((pos) => {
 const RAIL = [FRONT + 1.6, FRONT + 1.9];
 const LOSS = 2.3;                              // the block of the loss stands this far past the probabilities, so that it does not hide their front bar
 // At each part with numbers to learn a branch leaves the path, once backprop is built. It reaches the part near the face its numbers come out of.
-const branches = BUILT.backprop ? PARTS.find(({ id }) => id === "backprop").blames.map((id) => ({ id, at: LINE.findIndex(([part]) => part === id) })) : [];
+const branches = BUILT.backprop ? LEARNED.map((id) => ({ id, at: LINE.findIndex(([part]) => part === id) })) : [];
 const turnOff = (pos, { at }) => pos[at][1] - 0.15;
 const railStart = (pos) => middle(pos, "probabilities") + LOSS - 0.6;
 const rail = track("backprop", RAIL, railStart, (pos) => middle(pos, "embedding") + 0.7, (a, b, pos) => [
@@ -146,17 +146,19 @@ function fill(slice, id, box, nth) {
   const near = [thick, front, height], left = [0, front, height], right = [thick, back, height], foot = [thick, front, 0];
   const rim = el("path", { class: "rim", d: edges(left, near, right) + edges(near, foot)
     + edges(left, [0, front, 0], foot, [thick, back, 0], right, [0, back, height], left) }, slice);
-  const make = (blaming) => {                  // draws what the block holds: two pictures, and how they lie and move
-    const held = HOLDS[id](BUILT[id], nth, blaming), { move, place, ...pictures } = glass(held, box);
+  const make = (shown) => {                    // draws what the block holds: two pictures, and how they lie and move
+    const held = HOLDS[id](BUILT[id], nth, shown), { move, place, ...pictures } = glass(held, box);
     return { marked: !!held.marked, move, place, blobs: [pictures.strands, pictures.ends].map((canvas) => new Promise((done) => canvas.toBlob(done))) };
   };
-  // A block that backprop leads to can show its numbers or the blame on them. These pictures are the big ones, too much work for a small
+  // A block with numbers to learn can show them, or the blame on them. These pictures are the big ones, too much work for a small
   // machine while something moves. So both are drawn once and kept: the second in advance, see lightUp().
-  const twice = branches.some((branch) => branch.id === id), kept = {};
+  // The optimizer's copy of the numbers changes with every step, so that picture is drawn each time it is asked for.
+  const learned = branches.some((branch) => branch.id === id), kept = {};
   const lamp = { id, strands, ends, move: null, light() {
-    const blaming = active?.id === "backprop", { marked, move, place, blobs } = twice ? kept[blaming] ??= make(blaming) : make(blaming);
+    const shown = showing(), { marked, move, place, blobs } = learned && shown !== "copy" ? kept[shown] ??= make(shown) : make(shown);
     lamp.move = move;
-    for (const node of [strands, ends, rim]) node.classList.toggle("is-marked", marked);
+    // marked: what the chosen part works on. For backprop and the optimizer, that is every block with numbers to learn
+    for (const node of [strands, ends, rim]) node.classList.toggle("is-marked", marked || (learned && !!active?.learns));
     [strands, ends].forEach(async (image, i) => {
       const blob = await blobs[i];
       if (lamp.move !== move) return;                                      // it shows something else by now
@@ -165,13 +167,15 @@ function fill(slice, id, box, nth) {
       image.setAttribute("href", URL.createObjectURL(blob));
     });
   }, prepare() {                               // draws one that is still missing, and says whether there was any
-    const missing = twice ? [false, true].filter((blaming) => !kept[blaming]) : [];
+    const missing = learned ? ["own", "blame"].filter((shown) => !kept[shown]) : [];
     if (missing.length) kept[missing[0]] = make(missing[0]);
     return missing.length > 0;
   } };
   lamps.push(lamp);
 }
 const light = (id) => lamps.forEach((lamp) => { if (lamp.id === id) lamp.light(); });
+// What the blocks with numbers to learn show: the blame on them for backprop, the optimizer's copy once it has taken a step, or else their own numbers.
+const showing = () => (active?.id === "backprop" ? "blame" : active?.id === "optimizer" && practice?.taken ? "copy" : "own");
 // The light goes on in one part after another, once the page is up: all at once would keep a small machine busy for too long.
 function lightUp() {
   const waiting = lamps.filter((lamp) => !lamp.move);
@@ -200,7 +204,8 @@ function lap() {
   run();
 }
 
-// Sends the blame from the loss back to every part with numbers to learn. They are dark until it reaches them, see draw().
+// Sends the blame from the loss back to every part with numbers to learn. For backprop they are dark until it reaches them, see draw().
+// For the optimizer they show their new numbers once it does.
 function sendBlame() {
   if (still) return branches.forEach(({ id }) => light(id));
   for (const branch of branches) branch.ready = false;
@@ -341,16 +346,17 @@ function draw() {
   for (const branch of branches) {
     branch.due = ROUND * (branch.way / longest) ** (1 / slowly);
     runTo(branch.light, gone / branch.way, 130 / branch.way);
-    branch.trail.style.strokeDasharray = active?.id === "backprop" ? 100 * Math.min(1, gone / branch.way) + " 200" : "0 200";
+    branch.trail.style.strokeDasharray = active?.learns ? 100 * Math.min(1, gone / branch.way) + " 200" : "0 200";
   }
   for (const { id, strands, ends, move } of lamps) {
     if (!move) continue;
-    const branch = active?.id === "backprop" && branches.find((b) => b.id === id);
+    const branch = active?.learns && branches.find((b) => b.id === id), dark = active?.id === "backprop";
     const came = branch ? clamp((blamed - branch.due) / BEAM) : beam;      // how far the light in this block has come
-    // the way it still has to go: it slows down towards the end. Blame comes from the other side, where the numbers go out
-    const left = branch ? -((1 - came) ** 2) : running.includes(id) ? (1 - came) ** 2 : 0;
-    // how far the block has gone dark: the old token goes out once the arm has the new one, and where blame is due nothing shows before it
-    const out = branch ? Number(came === 0) : id === "next" && fetching < PUT ? clamp((fetching - TAKE) / 0.1) : 0;
+    // the way it still has to go: it slows down towards the end. Blame comes from the other side, where the numbers go out.
+    // For the optimizer the old numbers stay as they are until the blame is there
+    const left = branch ? (dark || came ? -((1 - came) ** 2) : 0) : running.includes(id) ? (1 - came) ** 2 : 0;
+    // how far the block has gone dark: the old token goes out once the arm has the new one, and where backprop sends blame nothing shows before it
+    const out = branch ? Number(dark && came === 0) : id === "next" && fetching < PUT ? clamp((fetching - TAKE) / 0.1) : 0;
     ends.setAttribute("transform", move(left));
     ends.style.transition = left || out ? "none" : "";                     // on the way its brightness follows this clock. After that it settles softly
     ends.style.opacity = out ? 1 - out : left ? Math.min(1, came * 5) : "";
@@ -369,8 +375,10 @@ function tick(time) {
   beam = Math.min(1, beam + passed / BEAM);
   round = Math.min(1, round + passed / ROUND);
   blamed = Math.min(ROUND + BEAM, blamed + passed);
-  for (const branch of branches) {             // the blame in a block is drawn just before it gets there, while the block is dark
-    if (branch.ready === false && blamed > branch.due - 300) { branch.ready = true; light(branch.id); }
+  // What a block shows on arrival is drawn then. For backprop a little earlier, while the block is still dark: its picture is big
+  const early = active?.id === "backprop" ? 300 : 0;
+  for (const branch of branches) {
+    if (branch.ready === false && blamed >= branch.due - early) { branch.ready = true; light(branch.id); }
   }
   follow = 1 - Math.exp(-passed / 45);
   const was = fetching, passes = (moment) => was < moment && fetching >= moment;
@@ -433,7 +441,8 @@ function hover(id) {
 function centre() {
   if (!active) return;
   // a block rather than a long path. For backprop, which is only a path, the first block it leads to
-  const piece = fig.querySelector('.inst[data-part="' + (active.blames?.[0] ?? active.id) + '"]:not(:has(.flat))') || fig.querySelector(".inst.is-active");
+  const block = (id) => fig.querySelector('.inst[data-part="' + id + '"]:not(:has(.flat))');
+  const piece = block(active.id) || block(active.learns?.[0]) || fig.querySelector(".inst.is-active");
   const a = piece.getBoundingClientRect(), b = stage.getBoundingClientRect();
   stage.scrollBy({ left: a.left + a.width / 2 - b.left - b.width / 2, behavior: still ? "auto" : "smooth" });
 }
@@ -460,7 +469,7 @@ function select(id) {
     }
     // for these parts the bars show other tokens
     if (before?.id === "next" || [before?.id, active?.id].some((id) => ["loss", "backprop"].includes(id))) light("probabilities");
-    if (before?.id === "backprop") {           // its blocks get their own numbers back
+    if (before?.learns || active?.id === "optimizer") {      // the blocks with numbers to learn show something else now, see showing()
       blamed = ROUND + BEAM;
       for (const { id } of branches) light(id);
     }
