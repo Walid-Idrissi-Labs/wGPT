@@ -290,7 +290,6 @@ button {
 /* the light on its way back to the text */
 .courier {
   fill: none;
-  stroke-dasharray: 3 200;
   stroke-linecap: round;
   stroke-linejoin: round;
   pointer-events: none;
@@ -298,6 +297,11 @@ button {
 
 .courier.core { stroke: #f2f0ff; stroke-width: 3; }
 .courier.glow { stroke: var(--accent); stroke-width: 11; stroke-opacity: 0.4; }
+
+/* the blame runs through the whole drawing, seen from afar: a bigger light, and a path that is only lit where the light has been */
+.trail { fill: none; stroke: #6f5cf0; stroke-width: 5; stroke-linejoin: round; pointer-events: none; }
+.inst:has(.trail) .courier.core { stroke-width: 6; }
+.inst:has(.trail) .courier.glow { stroke-width: 20; stroke-opacity: 0.55; }
 
 .inst.is-hover polygon { stroke: var(--accent-hi); }
 .inst.is-hover .top { fill: #2b2850; }
@@ -330,6 +334,7 @@ button {
 .inst.is-built.is-active .front { fill: #1c1944; }
 .inst.is-built.is-active .flat { fill: #4536b0; }
 .inst.is-built.is-active .head { fill: #e4dfff; }
+.inst.is-built.is-active:has(.trail) .flat { fill: #1b1936; stroke: rgba(184, 176, 255, 0.6); }
 
 .has-active .inst:not(.is-active):not(.is-hover) polygon { stroke: rgba(176, 168, 255, 0.2); }
 .has-active .inst.is-built:not(.is-active):not(.is-hover) polygon { stroke: rgba(184, 176, 255, 0.55); }

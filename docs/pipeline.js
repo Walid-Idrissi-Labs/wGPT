@@ -62,7 +62,8 @@ const PARTS = [
     line: "how wrong the guess was",
     about: "During training we know the real next token. The loss is a single number saying how surprised the model was to see it." },
 
-  { id: "backprop", name: "backprop", kind: "training",
+  { id: "backprop", name: "backprop", kind: "training", takes: "loss",
+    blames: ["unembedding", "embedding"],        // the parts with numbers to learn, in the order the blame reaches them
     line: "traces the blame backwards",
     about: "Works backwards through every part to find how much each number in the model contributed to the loss." },
 

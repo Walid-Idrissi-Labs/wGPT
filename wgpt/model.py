@@ -26,6 +26,11 @@ class GPT:
         x = self.embedding.forward(ids)         # (B, T, C)
         return self.unembedding.forward(x)      # (B, T, V)
 
+    def backward(self, grad):
+        """The blame on the logits (B, T, V) goes back through the layers, last to first. Each keeps the blame on its own numbers."""
+        grad = self.unembedding.backward(grad)  # (B, T, C)
+        self.embedding.backward(grad)
+
     def generate(self, ids, count, rng, temperature=1.0):
         """Write on: token ids (T,) -> up to (T + count,), shorter if END is drawn. Every new token is added to the text before the next one is drawn."""
         #the count serves as the limit, but typically we count on the gpt to generate an END token 

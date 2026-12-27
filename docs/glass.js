@@ -11,6 +11,15 @@ const numbersOf = (rows, cols, scale, value) => {
   return { rows, cols, colour: (r, c) => colour(value(r, c)) };
 };
 
+// The blame on a table, for while backprop is chosen. A strand stands for a patch of the table, tall and wide, and takes
+// the strongest blame in it, so that none is lost between the strands.
+const blameOn = (table, tall, wide) => {
+  const rows = Math.ceil(table.length / tall), cols = Math.ceil(table[0].length / wide);
+  const colours = Array.from({ length: rows }, (_, r) => Array.from({ length: cols }, (_, c) => blameColour(
+    table.slice(r * tall, (r + 1) * tall).flatMap((row) => row.slice(c * wide, (c + 1) * wide)).reduce((a, b) => (Math.abs(b) > Math.abs(a) ? b : a), 0))));
+  return { rows, cols, colour: (r, c) => colours[r][c], marked: true };
+};
+
 // HOLDS[id](data) gives a grid of strands: their colours, and maybe the sign at the end of each. Or it gives words to set into the glass,
 // or a single letter, or for one of a row of bars, how far it is filled with light.
 const HOLDS = {
@@ -26,10 +35,10 @@ const HOLDS = {
     const ids = exampleIds(), most = DATA.tokenizer.tokens.length - 1;
     return { rows: 1, cols: ids.length, colour: (r, c) => rgb(LAMP.map((v) => Math.round(v * (0.15 + 0.85 * ids[c] / most)))) };
   },
-  // the tables and the grids, the same way round as in their views
-  embedding: (data) => numbersOf(data.table.length, data.table[0].length, data.scale, (r, c) => data.table[r][c]),
+  // the tables and the grids, the same way round as in their views. blaming: show the blame on the numbers instead
+  embedding: (data, nth, blaming) => blaming ? blameOn(blame().rows, 4, 3) : numbersOf(data.table.length, data.table[0].length, data.scale, (r, c) => data.table[r][c]),
   vectors: (data) => numbersOf(data.table[0].length, data.table.length, data.scale, (r, c) => data.table[c][r]),
-  unembedding: (data) => numbersOf(data.weight.length, data.weight[0].length, data.scale, (r, c) => data.weight[r][c]),
+  unembedding: (data, nth, blaming) => blaming ? blameOn(blame().weights, 3, 3) : numbersOf(data.weight.length, data.weight[0].length, data.scale, (r, c) => data.weight[r][c]),
   logits: (data) => numbersOf(data.table[0].length, data.table.length, data.scale, (r, c) => data.table[c][r]),
   // A strand goes in with the colour of a score and comes out as a probability, the brighter the likelier. It stands for three
   // neighbouring tokens: the best of their scores goes in, and what comes out is the probability that it is one of them.
@@ -42,17 +51,18 @@ const HOLDS = {
     return { rows: Math.ceil(table[0].length / 3), cols: table.length,
       colour: (r, c, way) => (way < 0.5 ? score(Math.max(...three(table[c], r))) : glow(three(out[c], r).reduce((a, b) => a + b, 0))) };
   },
-  // The likeliest tokens after the picked one, a bar for each, the likeliest in front. Two parts mark one token among them:
-  // for the next token it is the one that was drawn, for the loss the one that really came.
+  // The likeliest tokens after the picked one, a bar for each, the likeliest in front. Some parts mark one token among them:
+  // for the next token it is the one that was drawn, for the loss and backprop the one that really came.
   probabilities(data, nth) {
-    const one = active?.id === "next" ? fetched : active?.id === "loss" ? answer() : null, row = one ? one.chances : probabilities()[chosen];
+    const one = active?.id === "next" ? fetched : ["loss", "backprop"].includes(active?.id) ? answer() : null, row = one ? one.chances : probabilities()[chosen];
     const id = (one ? one.bars : row.map((_, j) => j).sort((a, b) => row[b] - row[a]))[nth];
     return { level: row[id] / Math.max(...row), sign: glyph(id), marked: id === one?.token };
   },
-  // the average surprise over the example. A strand for each surprise runs into it: as bright as it is great, full for a model with no idea
-  loss() {
+  // The average surprise over the example. A strand for each surprise runs into it: as bright as it is great, full for a model with no idea.
+  // For backprop it is marked, because the blame sets out from it.
+  loss(data, nth, blaming) {
     const surprises = exampleIds().map((_, t) => answer(t).surprise), noIdea = Math.log(DATA.tokenizer.tokens.length);
-    return { letter: (surprises.reduce((a, b) => a + b, 0) / surprises.length).toFixed(2), fed: surprises.map((s) => Math.min(1, s / noIdea)) };
+    return { letter: (surprises.reduce((a, b) => a + b, 0) / surprises.length).toFixed(2), fed: surprises.map((s) => Math.min(1, s / noIdea)), marked: blaming };
   },
   // the token the arm has put there
   next: () => ({ letter: glyph(fetched.token) }),

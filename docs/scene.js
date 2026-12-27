@@ -51,7 +51,7 @@ const middle = (pos, id) => { const [a, b] = pos[LINE.findIndex(([p]) => p === i
 function el(name, attrs, parent) {
   const node = document.createElementNS(SVG_NS, name);
   for (const key in attrs) node.setAttribute(key, attrs[key]);
-  parent.appendChild(node);
+  parent?.appendChild(node);
   return node;
 }
 const setPoints = (polygon, points) => polygon.setAttribute("points", points.map((p) => pt(...p)).join(" "));
@@ -78,13 +78,25 @@ function track(id, [y0, y1], from, to, outline) {
   const heads = [1, 2, 3, 4].map(() => el("polygon", { class: "head" }, g));
   redraw.push((pos) => {
     const a = from(pos), b = to(pos), y = (y0 + y1) / 2;
-    setPoints(path, outline(a, b).map(([px, py]) => [px, py, 0]));
+    setPoints(path, outline(a, b, pos).map(([px, py]) => [px, py, 0]));
     heads.forEach((head, i) => {
       const x = a + (b - a) * (i + 1) / 5, dir = Math.sign(b - a);
       setPoints(head, [[x + 0.3 * dir, y, 0], [x - 0.12 * dir, y - 0.16, 0], [x - 0.12 * dir, y + 0.16, 0]]);
     });
   });
   return g;
+}
+
+// A light that runs along a path: a short dash, and a wider one that glows round it.
+const runner = (g) => ["glow", "core"].map((name) => el("path", { class: "courier " + name, pathLength: 100 }, g));
+const routeOf = (points) => "M" + points.map(([x, y]) => pt(x, y, 0)).join("L");
+// Puts it somewhere on its way: share runs from 0 to 1, and at 1 it is gone. long: the length of the dash, in hundredths of the way.
+function runTo(paths, share, long = 3) {
+  for (const path of paths) {
+    path.style.visibility = share < 1 ? "visible" : "hidden";
+    path.style.strokeDasharray = long + " 200";
+    path.setAttribute("stroke-dashoffset", (-(100 - long) * share).toFixed(2));
+  }
 }
 
 // Two paths run back along the front of the plate.
@@ -94,19 +106,35 @@ const loop = track("next", LOOP, (pos) => middle(pos, "next"), (pos) => middle(p
   [b - 0.15, FRONT], [b - 0.15, LOOP[1]], [a + 0.15, LOOP[1]], [a + 0.15, FRONT],
   [a - 0.15, FRONT], [a - 0.15, LOOP[0]], [b + 0.15, LOOP[0]], [b + 0.15, FRONT],
 ]);
-// The light that takes a drawn token back to the text: a short dash that runs along the path, and a wider one that glows round it.
-const courier = ["glow", "core"].map((name) => el("path", { class: "courier " + name, pathLength: 100 }, loop));
+const courier = runner(loop);                  // the light that takes a drawn token back to the text
 redraw.push((pos) => {
   const a = middle(pos, "next"), b = middle(pos, "text"), y = (LOOP[0] + LOOP[1]) / 2;
-  const way = "M" + [[a, FRONT], [a, y], [b, y], [b, FRONT]].map(([px, py]) => pt(px, py, 0)).join("L");
-  for (const path of courier) path.setAttribute("d", way);
+  for (const path of courier) path.setAttribute("d", routeOf([[a, FRONT], [a, y], [b, y], [b, FRONT]]));
 });
 
 // The far one carries the blame back during training: the loop that learns.
 const RAIL = [FRONT + 1.6, FRONT + 1.9];
 const LOSS = 2.3;                              // the block of the loss stands this far past the probabilities, so that it does not hide their front bar
-track("backprop", RAIL, (pos) => middle(pos, "probabilities") + LOSS - 0.6, (pos) => middle(pos, "embedding") + 0.7,
-  (a, b) => [[b, RAIL[0]], [a, RAIL[0]], [a, RAIL[1]], [b, RAIL[1]]]);
+// At each part with numbers to learn a branch leaves the path, once backprop is built. It reaches the part near the face its numbers come out of.
+const branches = BUILT.backprop ? PARTS.find(({ id }) => id === "backprop").blames.map((id) => ({ id, at: LINE.findIndex(([part]) => part === id) })) : [];
+const turnOff = (pos, { at }) => pos[at][1] - 0.15;
+const railStart = (pos) => middle(pos, "probabilities") + LOSS - 0.6;
+const rail = track("backprop", RAIL, railStart, (pos) => middle(pos, "embedding") + 0.7, (a, b, pos) => [
+  [b, RAIL[1]], [b, RAIL[0]],
+  ...branches.map((branch) => turnOff(pos, branch)).sort((x1, x2) => x1 - x2)
+    .flatMap((x) => [[x - 0.12, RAIL[0]], [x - 0.12, FRONT], [x + 0.12, FRONT], [x + 0.12, RAIL[0]]]),
+  [a, RAIL[0]], [a, RAIL[1]],
+]);
+for (const branch of branches) {               // each gets a light of its own. They leave the loss together, and part where the first one turns off
+  branch.trail = el("path", { class: "trail", pathLength: 100 });          // the path stays lit where the light has been
+  rail.insertBefore(branch.trail, rail.querySelector(".head"));
+  branch.light = runner(rail);
+  redraw.push((pos) => {
+    const a = railStart(pos), x = turnOff(pos, branch), y = (RAIL[0] + RAIL[1]) / 2;
+    branch.way = a - x + y - FRONT;            // how long its way is
+    for (const path of [branch.trail, ...branch.light]) path.setAttribute("d", routeOf([[a, y], [x, y], [x, FRONT]]));
+  });
+}
 
 // Makes a box of a built part a block of glass: what the part holds goes inside, and the edges of the glass over it.
 // A part can stand as a row of boxes; nth says which one this is, counted from the front.
@@ -118,18 +146,28 @@ function fill(slice, id, box, nth) {
   const near = [thick, front, height], left = [0, front, height], right = [thick, back, height], foot = [thick, front, 0];
   const rim = el("path", { class: "rim", d: edges(left, near, right) + edges(near, foot)
     + edges(left, [0, front, 0], foot, [thick, back, 0], right, [0, back, height], left) }, slice);
+  const make = (blaming) => {                  // draws what the block holds: two pictures, and how they lie and move
+    const held = HOLDS[id](BUILT[id], nth, blaming), { move, place, ...pictures } = glass(held, box);
+    return { marked: !!held.marked, move, place, blobs: [pictures.strands, pictures.ends].map((canvas) => new Promise((done) => canvas.toBlob(done))) };
+  };
+  // A block that backprop leads to can show its numbers or the blame on them. These pictures are the big ones, too much work for a small
+  // machine while something moves. So both are drawn once and kept: the second in advance, see lightUp().
+  const twice = branches.some((branch) => branch.id === id), kept = {};
   const lamp = { id, strands, ends, move: null, light() {
-    const held = HOLDS[id](BUILT[id], nth), { move, place, ...pictures } = glass(held, box);
+    const blaming = active?.id === "backprop", { marked, move, place, blobs } = twice ? kept[blaming] ??= make(blaming) : make(blaming);
     lamp.move = move;
-    for (const node of [strands, ends, rim]) node.classList.toggle("is-marked", !!held.marked);
-    for (const [image, canvas] of [[strands, pictures.strands], [ends, pictures.ends]]) {
+    for (const node of [strands, ends, rim]) node.classList.toggle("is-marked", marked);
+    [strands, ends].forEach(async (image, i) => {
+      const blob = await blobs[i];
+      if (lamp.move !== move) return;                                      // it shows something else by now
       for (const key in place) image.setAttribute(key, place[key]);
-      canvas.toBlob((blob) => {
-        if (lamp.move !== move) return;                                    // it has been drawn again since: a newer picture is coming
-        URL.revokeObjectURL(image.getAttribute("href"));                   // the picture it replaces, if there was one
-        image.setAttribute("href", URL.createObjectURL(blob));
-      });
-    }
+      URL.revokeObjectURL(image.getAttribute("href"));                     // the picture it replaces, if there was one
+      image.setAttribute("href", URL.createObjectURL(blob));
+    });
+  }, prepare() {                               // draws one that is still missing, and says whether there was any
+    const missing = twice ? [false, true].filter((blaming) => !kept[blaming]) : [];
+    if (missing.length) kept[missing[0]] = make(missing[0]);
+    return missing.length > 0;
   } };
   lamps.push(lamp);
 }
@@ -138,8 +176,8 @@ const light = (id) => lamps.forEach((lamp) => { if (lamp.id === id) lamp.light()
 function lightUp() {
   const waiting = lamps.filter((lamp) => !lamp.move);
   const next = waiting.find((lamp) => inView.includes(lamp.id)) ?? waiting[0];   // the chosen part goes first, with what it reads and writes
-  if (!next) return;
-  light(next.id);
+  if (next) light(next.id);
+  else if (!lamps.some((lamp) => lamp.prepare())) return;                  // last, what some blocks will show later
   setTimeout(lightUp, 30);
 }
 // Draws the light of some parts again, because what they hold has changed. Those in view get to see the new light come in.
@@ -159,6 +197,15 @@ function shine(...ids) {
 function lap() {
   if (still || round < 1) return;
   round = 0;
+  run();
+}
+
+// Sends the blame from the loss back to every part with numbers to learn. They are dark until it reaches them, see draw().
+function sendBlame() {
+  if (still) return branches.forEach(({ id }) => light(id));
+  for (const branch of branches) branch.ready = false;
+  blamed = 0;
+  shine("loss");
   run();
 }
 
@@ -276,8 +323,10 @@ const camera = aimed.slice();                  // the window on screen now
 const BEAM = 900;                              // ms the light takes to run through the chosen block
 let beam = 1;                                  // how far it has come: 0 where it enters, 1 at the face
 let running = [];                              // the parts whose light is on its way
-const ROUND = 2400;                            // ms a light takes along the path back to the text
-let round = 1;                                 // how far it has come
+const ROUND = 2400;                            // ms a light takes along a path that runs back
+let round = 1;                                 // how far the one to the text has come
+const slowly = 1.7;                            // the power that lets such a light set out slowly, so that it can be seen leaving
+let blamed = ROUND + BEAM;                     // ms since the blame left the loss. By then it has reached the last part and lit it
 const FETCH = 2200;                            // ms the arm takes to fetch a token
 let fetching = 1;                              // how far it has come
 let fetched = typeof last === "undefined" ? null : last;   // the draw it does this for: what the bars, the arm and the cube show
@@ -287,19 +336,27 @@ let inView = [];                               // the chosen part, and for an op
 function draw() {
   const pos = positions(open, room);
   redraw.forEach((piece) => piece(pos));
+  // the blame: how far it has come along the path, and when it reaches each branch's end
+  const longest = Math.max(...branches.map(({ way }) => way)), gone = longest * Math.min(1, blamed / ROUND) ** slowly;
+  for (const branch of branches) {
+    branch.due = ROUND * (branch.way / longest) ** (1 / slowly);
+    runTo(branch.light, gone / branch.way, 130 / branch.way);
+    branch.trail.style.strokeDasharray = active?.id === "backprop" ? 100 * Math.min(1, gone / branch.way) + " 200" : "0 200";
+  }
   for (const { id, strands, ends, move } of lamps) {
     if (!move) continue;
-    const left = running.includes(id) ? (1 - beam) ** 2 : 0;               // the way it still has to go: it slows down towards the end
-    const out = id === "next" && fetching < PUT ? clamp((fetching - TAKE) / 0.1) : 0;   // the old token goes out once the arm has the new one
+    const branch = active?.id === "backprop" && branches.find((b) => b.id === id);
+    const came = branch ? clamp((blamed - branch.due) / BEAM) : beam;      // how far the light in this block has come
+    // the way it still has to go: it slows down towards the end. Blame comes from the other side, where the numbers go out
+    const left = branch ? -((1 - came) ** 2) : running.includes(id) ? (1 - came) ** 2 : 0;
+    // how far the block has gone dark: the old token goes out once the arm has the new one, and where blame is due nothing shows before it
+    const out = branch ? Number(came === 0) : id === "next" && fetching < PUT ? clamp((fetching - TAKE) / 0.1) : 0;
     ends.setAttribute("transform", move(left));
     ends.style.transition = left || out ? "none" : "";                     // on the way its brightness follows this clock. After that it settles softly
-    ends.style.opacity = out ? 1 - out : left ? Math.min(1, beam * 5) : "";
+    ends.style.opacity = out ? 1 - out : left ? Math.min(1, came * 5) : "";
     strands.style.opacity = out ? 1 - out : "";
   }
-  for (const path of courier) {                // it sets out slowly, so that it can be seen leaving the new token
-    path.style.visibility = round < 1 ? "visible" : "hidden";
-    path.setAttribute("stroke-dashoffset", (-97 * round ** 1.7).toFixed(2));
-  }
+  runTo(courier, round ** slowly);
   fig.setAttribute("viewBox", camera.map((n) => n.toFixed(1)).join(" "));
 }
 
@@ -311,6 +368,10 @@ function tick(time) {
   const passed = Math.max(0, Math.min(time - then, 50)), share = 1 - Math.exp(-passed / GLIDE);
   beam = Math.min(1, beam + passed / BEAM);
   round = Math.min(1, round + passed / ROUND);
+  blamed = Math.min(ROUND + BEAM, blamed + passed);
+  for (const branch of branches) {             // the blame in a block is drawn just before it gets there, while the block is dark
+    if (branch.ready === false && blamed > branch.due - 300) { branch.ready = true; light(branch.id); }
+  }
   follow = 1 - Math.exp(-passed / 45);
   const was = fetching, passes = (moment) => was < moment && fetching >= moment;
   fetching = Math.min(1, fetching + passed / FETCH * (fetched === last ? 1 : 2.4));   // it hurries while newer tokens are waiting
@@ -325,7 +386,7 @@ function tick(time) {
   room.forEach((now, i) => { room[i] = near(now, roomy[i], share); });
   camera.forEach((now, i) => { camera[i] = near(now, aimed[i], share, 0.2); });
   draw();
-  const there = beam === 1 && round === 1 && fetching === 1 && open === target && room.every((now, i) => now === roomy[i]) && camera.every((now, i) => now === aimed[i]);
+  const there = beam === 1 && round === 1 && blamed === ROUND + BEAM && fetching === 1 && open === target && room.every((now, i) => now === roomy[i]) && camera.every((now, i) => now === aimed[i]);
   frame = there ? 0 : requestAnimationFrame(tick);
   stage.classList.toggle("is-moving", !there);   // the stylesheet keeps its costly effects for when nothing moves
   if (there) centre();                         // on a narrow screen, once the parts have stopped moving
@@ -370,8 +431,9 @@ function hover(id) {
 
 // On a narrow screen the drawing is wider than its box. This brings the chosen part to the middle of the box.
 function centre() {
-  const piece = fig.querySelector(".inst.is-active:not(:has(.flat))") || fig.querySelector(".inst.is-active");   // a block rather than a long path
-  if (!piece) return;
+  if (!active) return;
+  // a block rather than a long path. For backprop, which is only a path, the first block it leads to
+  const piece = fig.querySelector('.inst[data-part="' + (active.blames?.[0] ?? active.id) + '"]:not(:has(.flat))') || fig.querySelector(".inst.is-active");
   const a = piece.getBoundingClientRect(), b = stage.getBoundingClientRect();
   stage.scrollBy({ left: a.left + a.width / 2 - b.left - b.width / 2, behavior: still ? "auto" : "smooth" });
 }
@@ -396,7 +458,13 @@ function select(id) {
       fetched = last;
       light("next");
     }
-    if (before?.id === "next" || [before?.id, active?.id].includes("loss")) light("probabilities");   // for those two its bars show other tokens
+    // for these parts the bars show other tokens
+    if (before?.id === "next" || [before?.id, active?.id].some((id) => ["loss", "backprop"].includes(id))) light("probabilities");
+    if (before?.id === "backprop") {           // its blocks get their own numbers back
+      blamed = ROUND + BEAM;
+      for (const { id } of branches) light(id);
+    }
+    if ([before?.id, active?.id].includes("backprop")) light("loss");      // there the blame sets out
   }
   fig.classList.toggle("has-active", !!active);
   for (const node of pieces()) node.classList.toggle("is-active", !!active && node.dataset.part === active.id);
@@ -438,6 +506,7 @@ function select(id) {
   roomy = LINE.map(([part], i) => pictured.includes(i) && inView.includes(part) ? 1 : 0);      // their faces are to be seen whole
   if (active) setOpen(true); else run();
   if (active !== before && active?.id === "next") sendArm();
+  if (active !== before && active?.id === "backprop" && branches.length) sendBlame();
   if (active !== before) scrollTo({ top: 0, behavior: still ? "auto" : "smooth" });   // a new part is read from its start
   centre();
 }

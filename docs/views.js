@@ -181,14 +181,14 @@ const heatGrid = (rows, cols, px, py, gutter, colour, value) => {
 };
 
 // the colour bar under a heatmap, with its two ends and zero
-const scaleLegend = (scale) => {
+const scaleLegend = (scale, digits = 2, colour = colourScale(scale)) => {
   const box = document.createElement("div");
   box.className = "scale";
   box.setAttribute("aria-hidden", "true");
   const bar = document.createElement("div");
-  bar.style.background = "linear-gradient(90deg, " + [NEG, MID, POS].map(rgb).join(", ") + ")";
+  bar.style.background = "linear-gradient(90deg, " + [-1, -0.6, -0.3, -0.1, 0, 0.1, 0.3, 0.6, 1].map((t) => colour(t * scale) + " " + (50 + 50 * t) + "%").join(", ") + ")";
   const ends = document.createElement("div");
-  for (const text of ["−" + scale.toFixed(2), "0", "+" + scale.toFixed(2)]) {
+  for (const text of ["−" + scale.toFixed(digits), "0", "+" + scale.toFixed(digits)]) {
     const span = document.createElement("span");
     span.textContent = text;
     ends.appendChild(span);
@@ -303,12 +303,13 @@ const barChart = (count, lo, hi, format, marked) => {
       bar.classList.toggle("is-picked", i === picked);
     });
   };
-  const indexAt = (e) => {
+  // the place of a bar and the frame round it are asked for as in heatGrid, see pointAt
+  const cellAt = (e) => {
     const box = svg.getBoundingClientRect();
     const i = Math.floor(((e.clientX - box.left) * W / box.width - GUTTER) / PX);
-    return i >= 0 && i < count ? i : null;
+    return i >= 0 && i < count ? [i] : null;
   };
-  const frame = (i) => {
+  const frame = () => (i) => {
     if (i === undefined) return outline.setAttribute("visibility", "hidden");
     outline.setAttribute("x", GUTTER + i * PX);
     outline.setAttribute("visibility", "visible");
@@ -316,11 +317,30 @@ const barChart = (count, lo, hi, format, marked) => {
   const label = (i, text) => {
     if (i === undefined) return tag.setAttribute("visibility", "hidden");
     tag.setAttribute("x", GUTTER + i * PX + PX / 2);
-    tag.setAttribute("y", (shown[i] >= 0 ? y(shown[i]) : y(0)) - 4);
+    tag.setAttribute("y", y(shown[i] >= 0 ? shown[i] : Math.max(0, ...shown)) - 4);      // over a bar that points down, it clears its neighbours too
     tag.textContent = text;
     tag.setAttribute("visibility", "visible");
   };
-  return { svg, draw, indexAt, frame, label };
+  return { svg, draw, cellAt, frame, label };
+};
+
+// Lets a chart or a grid say what is under the pointer: read() gets the place of the bar or the cell. With pick, a click picks that place.
+const pointAt = (picture, readout, read, pick) => {
+  const outline = picture.frame("hover-cell");
+  picture.svg.addEventListener("pointermove", (e) => {
+    const at = picture.cellAt(e);
+    if (!at) { outline(); return readout.clear(); }
+    outline(...at);
+    read(...at);
+  });
+  picture.svg.addEventListener("pointerleave", () => { outline(); readout.clear(); });
+  if (!pick) return;
+  picture.svg.addEventListener("click", (e) => {
+    const at = picture.cellAt(e);
+    if (!at) return;
+    pick(...at);
+    read(...at);
+  });
 };
 
 // the bar chart for probabilities. Its top is a round number just above the highest bar, so tiny ones can be seen too
@@ -415,6 +435,34 @@ const surpriseAt = (scores, right) => {
 const answer = (t = chosen) => {
   const scores = DATA.logits.table[t], token = DATA.loss.targets[t], chances = softmax(scores, 1).chances;
   return { chances, token, surprise: surpriseAt(scores, token), bars: barsFor(chances, token) };
+};
+
+// ---- backprop: the blame on every number, worked back from the loss ----
+
+// The same steps as the backward methods in Python, for the whole example at once.
+let worked = null;                               // kept once it is worked out: nothing it depends on changes on the page
+const blame = () => {
+  if (worked) return worked;
+  const { table } = DATA.embedding, { weight } = DATA.unembedding, ids = DATA.logits.tokens, T = ids.length;
+  const sum = (a, by) => a.reduce((total, v, i) => total + v * by(i), 0);
+  // the loss, (T, V): the probability, minus 1 for the token that really came, shared over the positions
+  const scores = ids.map((_, t) => { const { chances, token } = answer(t); return chances.map((p, j) => (p - (j === token ? 1 : 0)) / T); });
+  // the unembedding: its biases (V,), its weights (C, V), and what it passes back, (T, C)
+  const columns = scores[0].map((_, j) => scores.map((row) => row[j]));
+  const bias = columns.map((column) => sum(column, () => 1));
+  const weights = weight.map((_, c) => columns.map((column) => sum(column, (t) => table[ids[t]][c])));
+  const vectors = scores.map((row) => weight.map((out) => sum(row, (j) => out[j])));
+  // the embedding, (V, C): each row gets what arrived where its token stood
+  const rows = table.map((row) => row.map(() => 0));
+  ids.forEach((id, t) => vectors[t].forEach((v, c) => { rows[id][c] += v; }));
+  return worked = { scores, bias, weights, rows, scale: Math.max(...[weights, rows].flat(2).map(Math.abs)) };
+};
+
+// Blame as a colour: red below zero, blue above, and dark at zero, so that it stands out where it lands. The square root lets weak blame show.
+const UNLIT = [24, 22, 40];
+const blameColour = (v) => {
+  const t = Math.sqrt(Math.min(1, Math.abs(v) / blame().scale)), end = v < 0 ? NEG : POS;
+  return rgb(UNLIT.map((dark, i) => Math.round(dark + (end[i] - dark) * t)));
 };
 
 // How a probability becomes a surprise: minus its logarithm, as a curve. A dot for each token of the example, and a ring round the picked one.
@@ -517,6 +565,9 @@ const flow = (part, box) => {
     box.append(heading("Drawn from: ", partLink("probabilities")), heading("Goes back to: ", partLink("text")));
   } else if (part.id === "loss") {
     box.append(heading("Reads: ", partLink("probabilities")), heading("Read by: ", partLink("backprop"), DATA.backprop ? "" : " (not built yet)"));
+  } else if (part.id === "backprop") {
+    box.append(heading("Starts from: ", partLink("loss")), heading("Finds the blame in: ", ...part.blames.flatMap((id, i) => [i ? ", " : "", partLink(id)])),
+      heading("Read by: ", partLink("optimizer"), DATA.optimizer ? "" : " (not built yet)"));
   } else if (part.kind === "data") {
     const maker = PARTS.find((p) => p.gives === part.id);
     if (maker) box.append(heading("Made by: ", partLink(maker.id)));
@@ -538,13 +589,7 @@ const barsPerToken = (table, box, { chart, top, one, many, write, about, notes }
   const ids = DATA.logits.tokens, T = ids.length;
   const row = tokenRow(ids, (t) => { choose(t); update(); });
   const readout = cellReadout("Point at a bar to read its " + one + ".");
-  chart.svg.addEventListener("pointermove", (e) => {
-    const j = chart.indexAt(e);
-    if (j === null) { chart.frame(); return readout.clear(); }
-    chart.frame(j);
-    readout.show(write(table[chosen][j]), " is the " + one + " of " + tokenName(j) + " after " + tokenName(ids[chosen]));
-  });
-  chart.svg.addEventListener("pointerleave", () => { chart.frame(); readout.clear(); });
+  pointAt(chart, readout, (j) => readout.show(write(table[chosen][j]), " is the " + one + " of " + tokenName(j) + " after " + tokenName(ids[chosen])));
 
   const five = document.createElement("ol");       // the five best tokens
   five.className = "top5";
@@ -671,7 +716,6 @@ const VIEWS = {
     big.svg.setAttribute("aria-label", "Heatmap of the embedding table: " + rows + " rows, one per token, and " +
       cols + " numbers in each row. Red is negative, grey is zero, blue is positive.");
     const pickRow = big.frame("picked");
-    const outline = big.frame("hover-cell");
     const pickLabel = svgNode("text", { class: "pick-label", x: GUTTER - 6 });
     big.svg.appendChild(pickLabel);
     const used = [...new Set(ids)];                  // a mark in the gutter on each row the example uses
@@ -707,19 +751,7 @@ const VIEWS = {
       numbers.fill(table[id]);
     };
 
-    big.svg.addEventListener("pointermove", (e) => {
-      const at = big.cellAt(e);
-      if (!at) { outline(); return readout.clear(); }
-      outline(at[0], at[1]);
-      read(at[0], at[1]);
-    });
-    big.svg.addEventListener("pointerleave", () => { outline(); readout.clear(); });
-    big.svg.addEventListener("click", (e) => {
-      const at = big.cellAt(e);
-      if (!at) return;
-      pick(at[0]);
-      read(at[0], at[1]);
-    });
+    pointAt(big, readout, read, (id) => pick(id));
     strip.svg.addEventListener("pointermove", (e) => {
       const at = strip.cellAt(e);
       if (at) read(picked, at[1]); else readout.clear();
@@ -745,25 +777,12 @@ const VIEWS = {
     grid.svg.setAttribute("aria-label", "The vectors of the first " + T + " tokens of the training text: one column per token, " +
       C + " numbers in each. Red is negative, grey is zero, blue is positive.");
     const pickCol = grid.frame("picked");
-    const outline = grid.frame("hover-cell");
     row.node.append(grid.svg);
 
     const readout = cellReadout();
     const read = (r, c) => readout.show(table[c][r],
       " is number " + (r + 1) + " of " + C + " for " + tokenName(ids[c]) + " (token " + (c + 1) + " of " + T + ")");
-    grid.svg.addEventListener("pointermove", (e) => {
-      const at = grid.cellAt(e);
-      if (!at) { outline(); return readout.clear(); }
-      outline(at[0], at[1]);
-      read(at[0], at[1]);
-    });
-    grid.svg.addEventListener("pointerleave", () => { outline(); readout.clear(); });
-    grid.svg.addEventListener("click", (e) => {
-      const at = grid.cellAt(e);
-      if (!at) return;
-      pick(at[1]);
-      read(at[0], at[1]);
-    });
+    pointAt(grid, readout, read, (r, t) => pick(t));
 
     const line = note("");                           // says which token is picked
     const numbers = numberList();
@@ -849,24 +868,7 @@ const VIEWS = {
     const input = () => tokenName(ids[chosen]);
     const name = (j) => tokenName(j) + " (token " + j + ")";
     // every grid and strip says what its number is; the last argument is whether a click picks the token to score
-    const wire = (g, read, clickable) => {
-      const outline = g.frame("hover-cell");
-      g.svg.addEventListener("pointermove", (e) => {
-        const at = g.cellAt(e);
-        if (!at) { outline(); return readout.clear(); }
-        outline(at[0], at[1]);
-        read(at[0], at[1]);
-      });
-      g.svg.addEventListener("pointerleave", () => { outline(); readout.clear(); });
-      if (!clickable) return;
-      g.svg.addEventListener("click", (e) => {
-        const at = g.cellAt(e);
-        if (!at) return;
-        scored = at[1];
-        update();
-        read(at[0], at[1]);
-      });
-    };
+    const wire = (g, read, clickable) => pointAt(g, readout, read, clickable && ((r, c) => { scored = c; update(); }));
     wire(inputStrip, (r, c) => readout.show(vectors[chosen][c],
       " is number " + (c + 1) + " of " + C + " in the vector of " + input()));
     wire(weightStrip, (r, c) => readout.show(weight[c][scored],
@@ -963,13 +965,7 @@ const VIEWS = {
     const chart = chanceChart(V);
     const readout = cellReadout("Point at a bar to read its probability.");
     let chances = [];
-    chart.svg.addEventListener("pointermove", (e) => {
-      const j = chart.indexAt(e);
-      if (j === null) { chart.frame(); return readout.clear(); }
-      chart.frame(j);
-      readout.show(percent(chances[j]), " is the probability of " + tokenName(j) + ". Its score is " + signed(scores[chosen][j], 4));
-    });
-    chart.svg.addEventListener("pointerleave", () => { chart.frame(); readout.clear(); });
+    pointAt(chart, readout, (j) => readout.show(percent(chances[j]), " is the probability of " + tokenName(j) + ". Its score is " + signed(scores[chosen][j], 4)));
 
     const steps = document.createElement("table");
     steps.className = "steps";
@@ -1047,13 +1043,8 @@ const VIEWS = {
 
     const chart = chanceChart(V, 1 / V);
     const readout = cellReadout("Point at a bar to read its probability.");
-    chart.svg.addEventListener("pointermove", (e) => {
-      const j = chart.indexAt(e);
-      if (j === null) { chart.frame(); return readout.clear(); }
-      chart.frame(j);
-      readout.show(percent(all[chosen].chances[j]), " is the probability of " + tokenName(j) + (j === all[chosen].token ? ", the token that really came" : ""));
-    });
-    chart.svg.addEventListener("pointerleave", () => { chart.frame(); readout.clear(); });
+    pointAt(chart, readout, (j) =>
+      readout.show(percent(all[chosen].chances[j]), " is the probability of " + tokenName(j) + (j === all[chosen].token ? ", the token that really came" : "")));
 
     const reading = cellReadout("Point at the curve to try other probabilities.");
     curve.svg.addEventListener("pointermove", (e) => {
@@ -1105,6 +1096,72 @@ const VIEWS = {
       note("In the drawing, the outlined bar is the token that really came. The block of the loss holds a strand for each of the " + T + " surprises, and their average."),
       verdict("loss", data.checks, ([seen, came, want]) =>
         Math.abs(seen.reduce((sum, id, t) => sum + surpriseAt(scoresAfter([id]), came[t]), 0) / seen.length - want) < 1e-4));
+    update();
+  },
+
+  backprop(data, box) {
+    const ids = DATA.logits.tokens, T = ids.length, { scores, bias, weights, rows, scale } = blame(), V = bias.length, C = weights.length;
+    const small = (v) => signed(v, 2), write = (v) => signed(v, 5), lowest = (values) => -roundTop(-Math.min(...values));
+
+    const again = document.createElement("button"), buttons = document.createElement("div");
+    buttons.className = "actions";
+    again.type = "button";
+    again.textContent = "Send the blame back again";
+    again.addEventListener("click", sendBlame);
+    buttons.append(again);
+
+    const row = tokenRow(ids, (t) => { choose(t); update(); });
+    const line = note("");
+    const all = scores.flat();
+    const chart = barChart(V, lowest(all), Math.max(0.01, ...all), small), said = cellReadout("Point at a bar to read its blame.", 5);
+    pointAt(chart, said, (j) => said.show(scores[chosen][j], " is the blame on the score of " + tokenName(j)));
+
+    // the biases and, column for column under them, the weights
+    const biases = barChart(V, lowest(bias), roundTop(Math.max(...bias)), small);
+    const grid = heatGrid(C, V, 6, 4, 44, blameColour, (r, c) => weights[r][c]);
+    const read = cellReadout("Point at a bar or a cell to read its blame.", 5);
+    const came = (j) => ids.filter((_, t) => DATA.loss.targets[t] === j).length;
+    pointAt(biases, read, (j) => read.show(bias[j], " is the blame on the bias of " + tokenName(j) + ". It came " + (came(j) || "no") + (came(j) === 1 ? " time" : " times")));
+    pointAt(grid, read, (r, c) => read.show(weights[r][c], " is the blame on weight " + (r + 1) + " of " + C + " for " + tokenName(c)));
+    biases.draw(bias);
+    const most = bias.indexOf(Math.min(...bias));
+    biases.label(most, glyph(most));
+    biases.svg.setAttribute("aria-label", "The blame on the " + V + " biases. The strongest is " + write(bias[most]) + " for " + tokenName(most) + ".");
+    grid.svg.setAttribute("aria-label", "Heatmap of the blame on the unembedding weights: " + V + " columns, one per token, and " + C + " numbers in each. Red is negative, dark is zero, blue is positive.");
+
+    const used = [...new Set(ids)];
+    const table = heatGrid(V, C, 8, 4, 54, blameColour, (r, c) => rows[r][c]);
+    for (const id of used) table.svg.append(svgNode("rect", { class: "used", x: 48, y: id * 4, width: 3, height: 3 }));
+    table.svg.setAttribute("aria-label", "Heatmap of the blame on the embedding table: " + V + " rows, one per token. Only " + used.length + " rows are not zero.");
+    const told = cellReadout("Point at a cell to read its blame.", 5);
+    pointAt(table, told, (r, c) => used.includes(r) ? told.show(rows[r][c], " is the blame on number " + (c + 1) + " of " + C + " in the row of " + tokenName(r))
+      : told.show("0", ": " + tokenName(r) + " is not in the example, so its row gets no blame"));
+
+    const update = () => {
+      const blamed = scores[chosen], token = DATA.loss.targets[chosen], other = -blamed[token] / (V - 1);
+      row.mark(chosen);
+      chart.draw(blamed);
+      chart.label(token, glyph(token));
+      chart.svg.setAttribute("aria-label", "The blame on the " + V + " scores after " + tokenName(ids[chosen]) + ": " + write(blamed[token]) + " for " + tokenName(token) + ", the token that really came, and a little above zero for all others.");
+      line.textContent = "After " + tokenName(ids[chosen]) + " (token " + (chosen + 1) + " of " + T + ") really came " + tokenName(token) + ". Its score gets " + write(blamed[token]) +
+        ", and each of the other " + (V - 1) + " gets about " + write(other) + ". Together they make 0.";
+      said.clear();
+    };
+
+    const [before, after] = data.step;
+    if (!still) box.append(buttons);                 // without motion there is nothing to send again
+    box.append(caption("The start of the training text. Pick a token to see the blame on its scores."), row.node, line,
+      caption("The blame on its " + V + " scores. Red: raise me and the loss goes down. Blue: lower me."), chart.svg, said.node,
+      caption("The unembedding: the blame on its " + V + " biases. All " + T + " charts like the one above, added up."), biases.svg,
+      caption("and on its " + (C * V).toLocaleString("en-US") + " weights, each column under the bias of the same token"), grid.svg, read.node,
+      caption("The embedding: the blame on its table, one row per token"), table.svg, scaleLegend(scale, 4, blameColour), told.node,
+      note("The marks on the left are the " + used.length + " different tokens of the example. The other " + (V - used.length) + " rows had no part in the loss, so they get no blame. The legend is for both tables."),
+      note("In the drawing, the blocks of the unembedding and the embedding show this blame instead of their weights. A strand stands for a small patch of the table, and shows the strongest blame in it."),
+      note("Nothing has moved yet. One step against all this blame would take the loss on the example from " + before.toFixed(4) + " to " + after.toFixed(4) + ". Taking such steps is the work of the optimizer."),
+      verdict("backprop", data.checks, ([what, place, want]) => {
+        const mine = { bias: () => bias, weights: () => weights.map((r) => r[place]), rows: () => rows[place] }[what]();
+        return mine.length === want.length && mine.every((v, i) => Math.abs(v - want[i]) < 2e-5);
+      }));
     update();
   },
 

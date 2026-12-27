@@ -91,6 +91,17 @@ measure = lambda text: float(loss.forward(model.forward(text[None, :-1]), text[N
 held = float(np.mean([measure(valid[i:i + 10_001]) for i in range(0, 200_000, 10_000)]))      # on text it will never train on, in runs of 10,000 tokens
 pairs = follows(train, config.vocab_size)
 
+# ---- backprop: the blame on every number of the model, for the example ----
+ids, targets = train[None, :EXAMPLE], train[None, 1:EXAMPLE + 1]           # one text, and the same text one token further on
+before = loss.forward(model.forward(ids), targets)
+model.backward(loss.backward())
+stepped = GPT(config, np.random.default_rng(SEED))                         # the same model again, moved one step against its blame
+stepped.embedding.weight -= embedding.weight_grad
+stepped.unembedding.weight -= unembedding.weight_grad
+stepped.unembedding.bias -= unembedding.bias_grad
+after = loss.forward(stepped.forward(ids), targets)
+size = embedding.weight.size + unembedding.weight.size + unembedding.bias.size
+
 page = {
     "text": {
         "code": REPO + "prepare.py",
@@ -205,6 +216,20 @@ page = {
         # the page works the loss out itself. On these texts it must agree: the tokens seen, the tokens that came, the loss
         "checks": [[text[:-1].tolist(), text[1:].tolist(), round(measure(text), 6)]
                    for text in (train[:EXAMPLE + 1], train[5000:5000 + EXAMPLE + 1], valid[3000:3000 + EXAMPLE + 1])],
+    },
+    "backprop": {
+        "code": link(GPT.backward),
+        "facts": [
+            ["numbers in the model", f"{size:,}"],
+            ["passes backwards", "1"],
+            ["runs of the model to find it by trying", f"{2 * size:,}"],   # each number nudged up once and down once
+            ["rows of the embedding table with any blame", f"{int(embedding.weight_grad.any(axis=1).sum())} of {config.vocab_size}"],
+        ],
+        "step": [round(float(before), 4), round(float(after), 4)],         # the loss on the example now, and after that one step
+        # the page works the blame out itself. It must agree on all biases, on the weights of one token and on the row of another
+        "checks": [["bias", 0, rounded(unembedding.bias_grad, 6)],
+                   ["weights", int(targets[0, 1]), rounded(unembedding.weight_grad[:, targets[0, 1]], 6)],
+                   ["rows", int(ids[0, 1]), rounded(embedding.weight_grad[ids[0, 1]], 6)]],
     },
     "next": {
         "code": link(GPT.generate),
