@@ -326,6 +326,42 @@ const barChart = (count, lo, hi, format, marked) => {
 const chanceChart = (count, marked) => barChart(count, 0, 1, (v) => Math.round(v * 100) + "%", marked);
 const roundTop = (highest) => [0.02, 0.05, 0.1, 0.2, 0.5].find((top) => highest <= top) ?? 1;
 
+// The probabilities side by side from 0 to 1, each as wide as its share, and a pointer where the random point fell.
+const ruler = (count) => {
+  const W = 566, TOP = 30, TALL = 26;
+  const svg = svgNode("svg", { class: "ruler", viewBox: "0 0 " + W + " 74", role: "img" });
+  const pieces = Array.from({ length: count }, (_, i) => svgNode("rect", { class: i % 2 ? "piece is-odd" : "piece", y: TOP, height: TALL }));
+  const pointer = svgNode("g", { class: "pointer" }), drop = svgNode("g"), sign = svgNode("text", { y: 9 });
+  drop.append(svgNode("path", { d: "M-5 18h10l-5 9z" }), sign);
+  pointer.append(svgNode("path", { class: "needle", d: "M0 27V" + (TOP + TALL + 4) }), drop);
+  svg.append(...pieces, pointer);
+  for (const [x, text, anchor] of [[0, "0", "start"], [W / 2, "0.5", "middle"], [W, "1", "end"]]) {
+    const tick = svgNode("text", { class: "tick", x, y: 68, "text-anchor": anchor });
+    tick.textContent = text;
+    svg.append(tick);
+  }
+  let shown = [];
+  const draw = ({ chances, point, token }) => {
+    shown = chances;
+    let x = 0;
+    pieces.forEach((piece, i) => {
+      piece.setAttribute("x", x * W);
+      piece.setAttribute("width", chances[i] * W);
+      piece.classList.toggle("is-picked", i === token);
+      x += chances[i];
+    });
+    pointer.style.transform = "translateX(" + point * W + "px)";
+    sign.textContent = glyph(token);
+    sign.setAttribute("text-anchor", point < 0.02 ? "start" : point > 0.98 ? "end" : "middle");
+  };
+  const fall = () => drop.animate([{ transform: "translateY(-18px)", opacity: 0 }, { transform: "none", opacity: 1 }], { duration: 350, easing: "cubic-bezier(0.5, 0, 0.9, 0.6)" });
+  const tokenAt = (e) => {
+    const box = svg.getBoundingClientRect();
+    return under(shown, (e.clientX - box.left) / box.width);
+  };
+  return { svg, draw, fall, tokenAt };
+};
+
 // the ids of the example this page follows through every part
 const exampleIds = () => DATA.ids.sample.slice(0, DATA.text.example).map((pair) => pair[1]);
 
@@ -338,6 +374,33 @@ const choose = (t) => {
 };
 let temperature = 1;                             // where the visitor left the slider of softmax. Everything after softmax follows it
 const probabilities = () => DATA.logits.table.map((scores) => softmax(scores, temperature).chances);      // (T, V), like the scores
+
+// ---- the model at work: it writes on from the example ----
+
+// The model as it is today: the vector of the last token, times the weights, plus the bias. One score per token that could follow.
+const scoresAfter = (ids) => {
+  const vector = DATA.embedding.table[ids.at(-1)], { weight, bias } = DATA.unembedding;
+  return bias.map((b, j) => vector.reduce((sum, v, c) => sum + v * weight[c][j], b));
+};
+// the token under a point from 0 to 1, when the probabilities lie side by side on a ruler of that length
+const under = (chances, point) => {
+  let edge = 0;
+  const j = chances.findIndex((p) => (edge += p) > point);
+  return j < 0 ? chances.length - 1 : j;         // rounding can leave the last edge a hair below 1
+};
+let written = [];                                // the example and every token drawn after it
+let last = null;                                 // the last draw: its probabilities, its random point, the token under it, the temperature
+const BARS = 5;                                  // how many tokens stand as bars of glass in the drawing
+const drawToken = (point = Math.random()) => {
+  const chances = softmax(scoresAfter(written), temperature).chances, token = under(chances, point);
+  // the bars the arm chooses from: the drawn token and the likeliest others, in the order they have on the ruler
+  const bars = chances.map((_, id) => id).sort((a, b) => (b === token) - (a === token) || chances[b] - chances[a]).slice(0, BARS).sort((a, b) => a - b);
+  last = { chances, point, token, temperature, bars };
+  written.push(token);
+};
+const isOver = (draw = last) => draw.token === 0;   // END was drawn: the text is over, so the model stops, like GPT.generate
+const startOver = (point) => { written = exampleIds(); drawToken(point); };
+if (typeof DATA !== "undefined") startOver(DATA.next.checks[0][0][0]);           // the first point is Python's, so the page always opens the same
 
 // a heat map of a whole data part: one column per token of the example, too small to read
 const chipGrid = (table, rowHeight, prefix, unit, colour) => {
@@ -392,6 +455,8 @@ const flow = (part, box) => {
     arrow.setAttribute("aria-hidden", "true");
     box.append(heading("Comes in: ", partLink(part.takes)), CHIP[part.takes](), arrow,
       heading("Goes out: ", partLink(part.gives)), DATA[part.gives] ? CHIP[part.gives]() : note("Not built yet."));
+  } else if (part.id === "next") {
+    box.append(heading("Drawn from: ", partLink("probabilities")), heading("Goes back to: ", partLink("text")));
   } else if (part.kind === "data") {
     const maker = PARTS.find((p) => p.gives === part.id);
     if (maker) box.append(heading("Made by: ", partLink(maker.id)));
@@ -900,5 +965,100 @@ const VIEWS = {
         "The five bars of glass above are these five, the likeliest in front. The fullest one is the highest of them, not 100%.",
         "This all comes from random weights for now" + (temperature === 1 ? ", so everything is about equally likely" : "") + ". Training will change that."],
     });
+  },
+
+  next(data, box) {
+    const V = DATA.tokenizer.tokens.length, MANY = 50, WRITE = "Write up to " + MANY + " more";
+    if (last.temperature !== temperature) {          // softmax was changed since: the same point falls on a ruler with other pieces
+      written.pop();
+      drawToken(last.point);
+    }
+
+    const story = document.createElement("pre");
+    story.className = "story";
+    story.setAttribute("aria-live", "off");          // or every single token would be read out while the model writes
+    const mark = document.createElement("mark");
+    mark.textContent = DATA.text.start.slice(0, DATA.text.example);
+    story.append(mark);
+    const strip = ruler(V);
+    const readout = cellReadout("Point at the ruler to read a piece.");
+    const line = note("");
+
+    const show = () => {
+      while (story.childElementCount <= written.length - DATA.text.example) {
+        const id = written[DATA.text.example + story.childElementCount - 1], span = document.createElement("span");
+        span.className = id < 2 ? "is-new is-special" : "is-new";
+        span.textContent = id < 2 ? glyph(id) : DATA.tokenizer.tokens[id];
+        story.append(span);
+      }
+      story.querySelector(".is-latest")?.classList.remove("is-latest");
+      story.lastElementChild.classList.add("is-latest");
+      story.scrollTop = story.scrollHeight;
+      strip.draw(last);
+      strip.svg.setAttribute("aria-label", "The " + V + " probabilities side by side, from 0 to 1. The point fell at " + last.point.toFixed(3) + ", on " + tokenName(last.token) + ".");
+      line.textContent = "The point fell at " + last.point.toFixed(3) + ", on " + tokenName(last.token) + ". Its piece takes up " + percent(last.chances[last.token]) +
+        " of the ruler. It joins the text" + (isOver() ? " and closes it: the model stops writing here." : ", and the whole model runs again.");
+      readout.clear();
+    };
+
+    const buttons = document.createElement("div");
+    buttons.className = "actions";
+    const button = (text, onClick) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = text;
+      b.addEventListener("click", onClick);
+      buttons.append(b);
+      return b;
+    };
+    let left = 0;                                    // how many tokens are still to come in one go
+    const once = (draw) => {
+      left = 0;
+      draw();
+      show();
+      if (!still) strip.fall();
+      sendArm();
+    };
+    const writeOn = () => {
+      if (left > 0 && story.isConnected) {           // the visitor may have gone to another part
+        do { drawToken(); left = isOver() ? 0 : left - 1; } while (still && left > 0);
+        show();
+        sendArm();
+        setTimeout(writeOn, 90);
+      } else {
+        left = 0;
+        many.textContent = WRITE;
+      }
+    };
+    button("Draw the next token", () => once(drawToken));
+    const many = button(WRITE, () => {
+      if (left > 0) { left = 0; return; }            // the button says Stop while the model writes
+      left = MANY;
+      many.textContent = "Stop";
+      writeOn();
+    });
+    button("Start over", () => once(() => { story.replaceChildren(mark); startOver(); }));
+
+    strip.svg.addEventListener("pointermove", (e) => {
+      const j = strip.tokenAt(e);
+      readout.show(percent(last.chances[j]), " of the ruler belongs to " + tokenName(j));
+    });
+    strip.svg.addEventListener("pointerleave", readout.clear);
+
+    box.append(caption("The text so far. After the example, the model writes"), story, buttons,
+      caption("The draw: the " + V + " probabilities side by side, and a random point"), strip.svg, readout.node, line,
+      note("In the drawing, " + BARS + " bars stand for this ruler: the likeliest tokens and the drawn one, in the same order. The arm fetches the drawn one, even when another bar is fuller."),
+      heading("Temperature: " + temperature + ", set in ", partLink("softmax")),
+      note("The wider a piece, the more often the point falls on it. A lower temperature makes the widest piece wider still. Always taking that piece would send this model round in circles: it only sees the last token, so the same token would always be followed by the same one."),
+      note("Drawing END stops the writing: END closes every story in the training text. The weights are random for now, so this model writes noise and stops by chance. After training, this same loop will write stories."),
+      verdict("model", data.checks, ([points, want]) => {
+        const ids = exampleIds();
+        for (const point of points) {
+          ids.push(under(softmax(scoresAfter(ids), 1).chances, point));
+          if (ids.at(-1) === 0) break;               // END
+        }
+        return String(ids.slice(DATA.text.example)) === String(want);
+      }));
+    show();
   },
 };

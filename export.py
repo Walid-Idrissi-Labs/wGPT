@@ -165,6 +165,16 @@ page = {
             [f"one in {config.vocab_size}", f"{1 / config.vocab_size:.2%}"],
         ],
     },
+    "next": {
+        "code": link(GPT.generate),
+        "facts": [
+            ["tokens to choose from", str(config.vocab_size)],
+            ["drawn per round", "1"],
+        ],
+        # the page writes with a copy of the model. From the same random points it must write what ours writes, and stop at END too: the points, the tokens
+        "checks": [[np.random.default_rng(seed).random(40).tolist(),       # rng.choice takes one such point for each token it draws
+                    model.generate(start, 40, np.random.default_rng(seed))[EXAMPLE:].tolist()] for seed in (0, 1, 2)],
+    },
 }
 
 with open("docs/data.js", "w") as out:

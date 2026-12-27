@@ -2,8 +2,11 @@
 
 from dataclasses import dataclass
 
+import numpy as np
+
 from wgpt.embedding import Embedding
 from wgpt.linear import Linear
+from wgpt.softmax import softmax
 
 
 @dataclass                      # writes the __init__ for us: Config(vocab_size=87, d_model=64)
@@ -22,3 +25,15 @@ class GPT:
         """Token ids (B, T) -> logits (B, T, V): for each token, a score for every token that could come next."""
         x = self.embedding.forward(ids)         # (B, T, C)
         return self.unembedding.forward(x)      # (B, T, V)
+
+    def generate(self, ids, count, rng, temperature=1.0):
+        """Write on: token ids (T,) -> up to (T + count,), shorter if END is drawn. Every new token is added to the text before the next one is drawn."""
+        #the count serves as the limit, but typically we count on the gpt to generate an END token 
+        for _ in range(count):
+            logits = self.forward(ids[None])[0, -1]                     # a batch of one text; only the scores after its last token count
+            probabilities = softmax(logits, temperature)                # (V,)
+            token = rng.choice(len(probabilities), p=probabilities)     # by chance, better than greedy picking post softmax; this way an output of 0.4 after softmax has 40% of showing up, instead of only being picked if it is the highest. this allows to avoid loops like "i think i think i think"
+            ids = np.append(ids, token)
+            if token == 0:                                              # END: the text is over
+                break
+        return ids

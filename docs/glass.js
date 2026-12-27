@@ -12,7 +12,7 @@ const numbersOf = (rows, cols, scale, value) => {
 };
 
 // HOLDS[id](data) gives a grid of strands: their colours, and maybe the sign at the end of each. Or it gives words to set into the glass,
-// or for one of a row of bars, how far it is filled with light.
+// or a single letter, or for one of a row of bars, how far it is filled with light.
 const HOLDS = {
   text: (data) => ({ words: data.start.slice(0, data.example).trim().split(/\s+/) }),
   // every token the tokenizer knows. The last row is not full: no sign, no strand
@@ -42,11 +42,14 @@ const HOLDS = {
     return { rows: Math.ceil(table[0].length / 3), cols: table.length,
       colour: (r, c, way) => (way < 0.5 ? score(Math.max(...three(table[c], r))) : glow(three(out[c], r).reduce((a, b) => a + b, 0))) };
   },
-  // the likeliest tokens after the picked one, a bar for each, the likeliest in front
+  // the likeliest tokens after the picked one, a bar for each, the likeliest in front. For the next token: the bars the arm chooses from
   probabilities(data, nth) {
-    const row = probabilities()[chosen], order = row.map((_, id) => id).sort((a, b) => row[b] - row[a]);
-    return { level: row[order[nth]] / row[order[0]], sign: glyph(order[nth]) };
+    const drawn = active?.id === "next" ? fetched : null, row = drawn ? drawn.chances : probabilities()[chosen];
+    const id = (drawn ? drawn.bars : row.map((_, j) => j).sort((a, b) => row[b] - row[a]))[nth];
+    return { level: row[id] / Math.max(...row), sign: glyph(id), drawn: id === drawn?.token };
   },
+  // the token the arm has put there
+  next: () => ({ letter: glyph(fetched.token) }),
 };
 
 // ---- drawing it ----
@@ -82,7 +85,7 @@ function glass(held, box) {
   strands.lineWidth = 0.8;
   for (const p of [[thick, back, 0], [0, front, 0], [0, back, height]]) line(strands, at(0, back, 0), at(...p));
 
-  const draw = held.words ? drawWords : held.level === undefined ? drawStrands : drawBar;
+  const draw = held.words ? drawWords : held.letter ? drawLetter : held.level === undefined ? drawStrands : drawBar;
   const move = draw(held, { ...box, wall, strands, ends });
 
   // The lights spill a little: the picture over itself, made small and then large again. That is a blur every browser has.
@@ -147,18 +150,29 @@ function write(ctx, text, spot, right, down, size, colour, align) {
   ctx.restore();
 }
 
-// Letters that stand in the glass: the same words from the bottom up, brighter towards the top. Their light rises.
+// gives letters depth: the same picture again and again through the glass, from 0 to 1, brighter and brighter
+function deepen(times, layer) {
+  for (let k = 0; k < times; k++) layer(k / times, "rgba(143, 124, 255, " + (0.05 + 0.4 * (k / times) ** 2).toFixed(3) + ")");
+}
+
+// Letters that stand in the glass: the same words from the bottom up. Their light rises.
 function drawWords({ words }, { thick, height, back, front, wall, strands, ends }) {
   const row = (front - back) / (words.length + 1);                          // the first row stays free: the next block stands in front of it
   const size = Math.min((thick - 2 * wall) / (0.62 * Math.max(...words.map((word) => word.length))), row / 1.2);
   const layer = (ctx, z, colour) => words.forEach((word, i) =>
     write(ctx, word, [wall, back + (i + 1.5) * row, z], [1, 0, 0], [0, 1, 0], size, colour, "left"));
-  for (let k = 0; k < 14; k++) {
-    const up = k / 14;
-    layer(strands, wall / 2 + (height - wall) * up, "rgba(143, 124, 255, " + (0.05 + 0.4 * up * up).toFixed(3) + ")");
-  }
+  deepen(14, (up, colour) => layer(strands, wall / 2 + (height - wall) * up, colour));
   layer(ends, height - wall / 2, "#f2f0ff");
   return shift(at(0, 0, -height));
+}
+
+// One letter, from the back of the block to the side that faces us. Its light comes forward.
+function drawLetter({ letter }, { thick, height, back, front, wall, strands, ends }) {
+  const size = 1.35 * (height - 2 * wall) * Math.min(1, 1.25 / letter.length), from = back + wall, to = front - wall;
+  const layer = (ctx, y, colour) => write(ctx, letter, [thick / 2, y, height / 2], [1, 0, 0], [0, 0, -1], size, colour, "center");
+  deepen(12, (along, colour) => layer(strands, from + (to - from) * along, colour));
+  layer(ends, to, "#f2f0ff");
+  return shift(at(0, from - to, 0));
 }
 
 // Strands along the way of the text. Their light comes in at the back and runs to the far face.

@@ -1,4 +1,4 @@
-"""Tests for the GPT model: config defaults, table shapes, the embedding start, forward, and position rules."""
+"""Tests for the GPT model: config defaults, table shapes, the embedding start, forward, position rules, and generate."""
 
 import numpy as np
 
@@ -64,3 +64,67 @@ def test_untrained_logits_are_tiny():
     model = GPT(Config(vocab_size=VOCAB), np.random.default_rng(0))
     ids = np.arange(VOCAB, dtype=np.uint16).reshape(1, VOCAB)
     assert np.abs(model.forward(ids)).max() < 0.05
+
+
+def without_end():
+    """A model that never draws END (id 0), so that only count decides how much it writes."""
+    model = GPT(Config(vocab_size=VOCAB), np.random.default_rng(0))
+    model.unembedding.bias[0] = -100
+    return model
+
+
+def test_generate_keeps_prompt_and_adds_count_ids():
+    """generate returns the prompt first, then count new ids in range; the prompt is not changed and count 0 gives it back."""
+    model = without_end()
+    prompt = np.arange(9, dtype=np.uint16)
+    before = prompt.copy()
+    out = model.generate(prompt, 20, np.random.default_rng(1))
+    assert out.shape == (29,)
+    np.testing.assert_array_equal(out[:9], prompt)
+    assert out.min() >= 0 and out.max() < VOCAB
+    np.testing.assert_array_equal(prompt, before)
+    np.testing.assert_array_equal(model.generate(prompt, 0, np.random.default_rng(1)), prompt)
+
+
+def test_generate_same_seed_same_tokens():
+    """The same seed gives the same 40 new tokens; another seed gives different ones."""
+    model = without_end()
+    prompt = np.arange(9, dtype=np.uint16)
+    first = model.generate(prompt, 40, np.random.default_rng(1))
+    again = model.generate(prompt, 40, np.random.default_rng(1))
+    other = model.generate(prompt, 40, np.random.default_rng(2))
+    np.testing.assert_array_equal(first, again)
+    assert not np.array_equal(first, other)
+
+
+def test_generate_tiny_temperature_takes_the_top_score():
+    """At temperature 1e-7 each new token is the argmax of the scores, the same as a plain greedy loop."""
+    model = without_end()
+    prompt = np.arange(9, dtype=np.uint16)
+    text = list(prompt)
+    for _ in range(30):
+        scores = model.forward(np.array(text, dtype=np.uint16)[None])[0, -1]
+        text.append(int(np.argmax(scores)))
+    out = model.generate(prompt, 30, np.random.default_rng(3), temperature=1e-7)
+    np.testing.assert_array_equal(out, text)
+
+
+def test_generate_draws_follow_the_probabilities():
+    """With scores fixed to log(0.7, 0.2, 0.1), each token's share of 3000 new ones is within 0.03 of its probability."""
+    model = GPT(Config(vocab_size=4, d_model=4), np.random.default_rng(0))
+    model.unembedding.weight[:] = 0
+    model.unembedding.bias[:] = [-100, *np.log([0.7, 0.2, 0.1])]        # END practically never comes, or it would stop the draws
+    out = model.generate(np.array([1]), 3000, np.random.default_rng(4))
+    shares = np.bincount(out[1:], minlength=4)[1:] / 3000
+    assert np.all(np.abs(shares - [0.7, 0.2, 0.1]) < 0.03)
+
+
+def test_generate_stops_at_end():
+    """Drawing END (id 0) stops the writing and END is kept. count is the limit, and an END already in the prompt stops nothing."""
+    model = GPT(Config(vocab_size=4, d_model=4), np.random.default_rng(0))
+    model.embedding.weight[:] = 100 * np.eye(4)
+    model.unembedding.weight[:] = np.roll(np.eye(4), 1, axis=1)         # after 1 always comes 2, after 2 comes 3, after 3 END, after END 1
+    write = lambda prompt, count: model.generate(np.array(prompt), count, np.random.default_rng(0)).tolist()
+    assert write([1], 20) == [1, 2, 3, 0]
+    assert write([1], 2) == [1, 2, 3]
+    assert write([3, 0], 20) == [3, 0, 1, 2, 3, 0]

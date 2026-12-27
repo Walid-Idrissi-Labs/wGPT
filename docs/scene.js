@@ -84,15 +84,23 @@ function track(id, [y0, y1], from, to, outline) {
       setPoints(head, [[x + 0.3 * dir, y, 0], [x - 0.12 * dir, y - 0.16, 0], [x - 0.12 * dir, y + 0.16, 0]]);
     });
   });
+  return g;
 }
 
 // Two paths run back along the front of the plate.
 // The near one carries the new token back to the text: the loop that writes.
 const LOOP = [FRONT + 0.6, FRONT + 0.9];
-track("next", LOOP, (pos) => middle(pos, "next"), (pos) => middle(pos, "text"), (a, b) => [
+const loop = track("next", LOOP, (pos) => middle(pos, "next"), (pos) => middle(pos, "text"), (a, b) => [
   [b - 0.15, FRONT], [b - 0.15, LOOP[1]], [a + 0.15, LOOP[1]], [a + 0.15, FRONT],
   [a - 0.15, FRONT], [a - 0.15, LOOP[0]], [b + 0.15, LOOP[0]], [b + 0.15, FRONT],
 ]);
+// The light that takes a drawn token back to the text: a short dash that runs along the path, and a wider one that glows round it.
+const courier = ["glow", "core"].map((name) => el("path", { class: "courier " + name, pathLength: 100 }, loop));
+redraw.push((pos) => {
+  const a = middle(pos, "next"), b = middle(pos, "text"), y = (LOOP[0] + LOOP[1]) / 2;
+  const way = "M" + [[a, FRONT], [a, y], [b, y], [b, FRONT]].map(([px, py]) => pt(px, py, 0)).join("L");
+  for (const path of courier) path.setAttribute("d", way);
+});
 
 // The far one carries the blame back during training: the loop that learns.
 const RAIL = [FRONT + 1.6, FRONT + 1.9];
@@ -108,11 +116,12 @@ function fill(slice, id, box, nth) {
   const [strands, ends] = ["strands", "ends"].map((name) => el("image", { class: name }, slice));
   const edges = (...points) => "M" + points.map((p) => pt(...p)).join("L");
   const near = [thick, front, height], left = [0, front, height], right = [thick, back, height], foot = [thick, front, 0];
-  el("path", { class: "rim", d: edges(left, near, right) + edges(near, foot)
+  const rim = el("path", { class: "rim", d: edges(left, near, right) + edges(near, foot)
     + edges(left, [0, front, 0], foot, [thick, back, 0], right, [0, back, height], left) }, slice);
-  const lamp = { id, ends, move: null, light() {
-    const { move, place, ...pictures } = glass(HOLDS[id](BUILT[id], nth), box);
+  const lamp = { id, strands, ends, move: null, light() {
+    const held = HOLDS[id](BUILT[id], nth), { move, place, ...pictures } = glass(held, box);
     lamp.move = move;
+    for (const node of [strands, ends, rim]) node.classList.toggle("is-drawn", !!held.drawn);
     for (const [image, canvas] of [[strands, pictures.strands], [ends, pictures.ends]]) {
       for (const key in place) image.setAttribute(key, place[key]);
       canvas.toBlob((blob) => {
@@ -128,7 +137,7 @@ const light = (id) => lamps.forEach((lamp) => { if (lamp.id === id) lamp.light()
 // The light goes on in one part after another, once the page is up: all at once would keep a small machine busy for too long.
 function lightUp() {
   const waiting = lamps.filter((lamp) => !lamp.move);
-  const next = waiting.find((lamp) => lamp.id === active?.id) ?? waiting[0];   // the chosen part goes first
+  const next = waiting.find((lamp) => inView.includes(lamp.id)) ?? waiting[0];   // the chosen part goes first, with what it reads and writes
   if (!next) return;
   light(next.id);
   setTimeout(lightUp, 30);
@@ -137,9 +146,33 @@ function lightUp() {
 function relight(...ids) {
   ids = ids.filter((id) => lamps.some((lamp) => lamp.id === id && lamp.move));   // without light yet, a part will get the new one anyway
   ids.forEach(light);
+  shine(...ids);
+}
+function shine(...ids) {
   running = ids.filter((id) => inView.includes(id));
   if (!running.length) return;
   beam = 0;
+  run();
+}
+
+// Sends a light once along the path back to the text. While one is on its way, it goes on.
+function lap() {
+  if (still || round < 1) return;
+  round = 0;
+  run();
+}
+
+// Sends the arm for the token that was drawn last. A busy arm finishes first, and then goes for the newest one.
+function sendArm() {
+  if (fetching < 1) return;
+  fetched = last;
+  if (still || !target) {                      // no motion wanted, or no arm to see: the token is there at once
+    relight("probabilities", "next");
+    if (!isOver(fetched)) lap();
+    return;
+  }
+  relight("probabilities");
+  fetching = 0;
   run();
 }
 
@@ -151,7 +184,7 @@ LINE.forEach(([id, thick, height], i) => {
   // a part that appears several times can say that only its first sheets exist yet
   const built = BUILT[id] && placed[id] <= (BUILT[id].sheets ?? Infinity);
   const g = instance(id, built);
-  const bars = id === "probabilities" ? 5 : 1;                 // probabilities stand as a row of bars, the five highest of them
+  const bars = id === "probabilities" ? BARS : 1;              // probabilities stand as a row of bars, a few of the highest
   const y0 = id === "next" ? FRONT - 0.8 : BACK;               // the new token is a single tile
   const step = (FRONT - y0) / bars, inset = bars > 1 ? 0.2 : 0;
   const slice = el("g", {}, g);                // drawn once, as if it stood at the start of the line. After that it only moves
@@ -175,6 +208,20 @@ function stand(id, level, half, height, past = 0) {
 }
 stand("optimizer", "embedding", 0.7, 1.0);
 stand("loss", "probabilities", 0.6, 0.8, LOSS);
+
+// The arm that fetches the drawn token, see arm.js. It stands between the bars and the last cube, so it is only there when they are apart.
+const RAISED = 16 / K / cosE;                  // how far the stylesheet lifts the cube while its part is chosen
+if (BUILT.next) {
+  const g = instance("next"), move = makeArm(g), [bars, cube] = ["probabilities", "next"].map((id) => LINE.findIndex(([part]) => part === id));
+  redraw.push((pos) => {
+    const nth = fetched.bars.indexOf(fetched.token);                       // its bar, counted from the front
+    move({ way: fetching, share: follow, letter: glyph(fetched.token), foot: [(pos[bars][1] + pos[cube][0]) / 2, BACK + 1.4],
+      bar: [middle(pos, "probabilities"), FRONT - (nth + 0.5) * DEPTH / BARS, LINE[bars][2]],
+      cube: [middle(pos, "next"), FRONT - 0.4, LINE[cube][2] + (active?.id === "next" ? RAISED : 0)] });
+    g.style.opacity = clamp(3 * open - 2);
+    g.style.visibility = open > 2 / 3 ? "" : "hidden";
+  });
+}
 
 // ---- camera: which part of the drawing is on screen ---------------------------
 
@@ -205,8 +252,9 @@ function aim() {
   if (!spots.length) return whole;             // nothing is chosen, or the part is not a block on the line
   const pos = positions(target, roomy);
   const seen = spots.filter((i) => pictured.includes(i));                    // its built slices, when it has some
-  const points = (seen.length ? seen : spots).flatMap((i) => corners(...pos[i], BACK, FRONT, 0, LINE[i][2]));
-  const box = grow(around(points, 70), whole[2] / CLOSE);
+  const box = grow(active.id === "next"
+    ? around(corners(pos[spots[0] - 1][0], pos[spots[0]][1], BACK, LOOP[1], 0, 3.1), 28)    // with the bars before it, and room for the arm over them
+    : around((seen.length ? seen : spots).flatMap((i) => corners(...pos[i], BACK, FRONT, 0, LINE[i][2])), 70), whole[2] / CLOSE);
   if (box[2] >= whole[2]) return whole;
   // not past the edges of the whole view: at the ends of the plate the part is off the middle, with no empty space beside it
   box[0] = Math.min(Math.max(box[0], whole[0]), whole[0] + whole[2] - box[2]);
@@ -226,16 +274,29 @@ const camera = aimed.slice();                  // the window on screen now
 const BEAM = 900;                              // ms the light takes to run through the chosen block
 let beam = 1;                                  // how far it has come: 0 where it enters, 1 at the face
 let running = [];                              // the parts whose light is on its way
+const ROUND = 2400;                            // ms a light takes along the path back to the text
+let round = 1;                                 // how far it has come
+const FETCH = 2200;                            // ms the arm takes to fetch a token
+let fetching = 1;                              // how far it has come
+let fetched = typeof last === "undefined" ? null : last;   // the draw it does this for: what the bars, the arm and the cube show
+let follow = 1;                                // the share of its way the arm covers in this frame
 let inView = [];                               // the chosen part, and for an operation also what it reads and what it writes
 
 function draw() {
   const pos = positions(open, room);
   redraw.forEach((piece) => piece(pos));
-  for (const { id, ends, move } of lamps) {
+  for (const { id, strands, ends, move } of lamps) {
     if (!move) continue;
     const left = running.includes(id) ? (1 - beam) ** 2 : 0;               // the way it still has to go: it slows down towards the end
+    const out = id === "next" && fetching < PUT ? clamp((fetching - TAKE) / 0.1) : 0;   // the old token goes out once the arm has the new one
     ends.setAttribute("transform", move(left));
-    ends.style.opacity = left ? Math.min(1, beam * 5) : "";
+    ends.style.transition = left || out ? "none" : "";                     // on the way its brightness follows this clock. After that it settles softly
+    ends.style.opacity = out ? 1 - out : left ? Math.min(1, beam * 5) : "";
+    strands.style.opacity = out ? 1 - out : "";
+  }
+  for (const path of courier) {                // it sets out slowly, so that it can be seen leaving the new token
+    path.style.visibility = round < 1 ? "visible" : "hidden";
+    path.setAttribute("stroke-dashoffset", (-97 * round ** 1.7).toFixed(2));
   }
   fig.setAttribute("viewBox", camera.map((n) => n.toFixed(1)).join(" "));
 }
@@ -245,14 +306,24 @@ let then = 0;                                  // when the last frame was drawn
 const near = (now, want, share, small = 0.002) => Math.abs(want - now) < small ? want : now + (want - now) * share;
 function tick(time) {
   // the share of the way left that this frame covers: by the clock, so a fast screen does not make a fast move
-  const share = 1 - Math.exp(-Math.max(0, Math.min(time - then, 50)) / GLIDE);
-  beam = Math.min(1, beam + Math.max(0, Math.min(time - then, 50)) / BEAM);
+  const passed = Math.max(0, Math.min(time - then, 50)), share = 1 - Math.exp(-passed / GLIDE);
+  beam = Math.min(1, beam + passed / BEAM);
+  round = Math.min(1, round + passed / ROUND);
+  follow = 1 - Math.exp(-passed / 45);
+  const was = fetching, passes = (moment) => was < moment && fetching >= moment;
+  fetching = Math.min(1, fetching + passed / FETCH * (fetched === last ? 1 : 2.4));   // it hurries while newer tokens are waiting
+  if (passes(0.6)) light("next");              // the new token is made ready while the cube is dark
+  if (passes(PUT)) {
+    shine("next");
+    if (!isOver(fetched)) lap();               // the light goes back to the text when the model runs again
+  }
+  if (passes(1) && fetched !== last) sendArm();
   then = time;
   open = near(open, target, share);
   room.forEach((now, i) => { room[i] = near(now, roomy[i], share); });
   camera.forEach((now, i) => { camera[i] = near(now, aimed[i], share, 0.2); });
   draw();
-  const there = beam === 1 && open === target && room.every((now, i) => now === roomy[i]) && camera.every((now, i) => now === aimed[i]);
+  const there = beam === 1 && round === 1 && fetching === 1 && open === target && room.every((now, i) => now === roomy[i]) && camera.every((now, i) => now === aimed[i]);
   frame = there ? 0 : requestAnimationFrame(tick);
   stage.classList.toggle("is-moving", !there);   // the stylesheet keeps its costly effects for when nothing moves
   if (there) centre();                         // on a narrow screen, once the parts have stopped moving
@@ -297,7 +368,7 @@ function hover(id) {
 
 // On a narrow screen the drawing is wider than its box. This brings the chosen part to the middle of the box.
 function centre() {
-  const piece = fig.querySelector(".inst.is-active");
+  const piece = fig.querySelector(".inst.is-active:not(:has(.flat))") || fig.querySelector(".inst.is-active");   // a block rather than a long path
   if (!piece) return;
   const a = piece.getBoundingClientRect(), b = stage.getBoundingClientRect();
   stage.scrollBy({ left: a.left + a.width / 2 - b.left - b.width / 2, behavior: still ? "auto" : "smooth" });
@@ -318,6 +389,12 @@ function select(id) {
   if (active !== before) {                     // light sets out through the part that was just chosen
     running = [active?.id];
     beam = 0;
+    if (before?.id === "next") {               // its bars showed another text, and the arm may still have been busy
+      fetching = 1;
+      fetched = last;
+      light("probabilities");
+      light("next");
+    }
   }
   fig.classList.toggle("has-active", !!active);
   for (const node of pieces()) node.classList.toggle("is-active", !!active && node.dataset.part === active.id);
@@ -358,6 +435,7 @@ function select(id) {
   say(active);
   roomy = LINE.map(([part], i) => pictured.includes(i) && inView.includes(part) ? 1 : 0);      // their faces are to be seen whole
   if (active) setOpen(true); else run();
+  if (active !== before && active?.id === "next") sendArm();
   if (active !== before) scrollTo({ top: 0, behavior: still ? "auto" : "smooth" });   // a new part is read from its start
   centre();
 }

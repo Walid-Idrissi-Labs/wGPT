@@ -183,7 +183,8 @@ button {
   cursor: pointer;
 }
 
-#toggle {
+#toggle,
+.actions button {
   padding: 7px 14px;
   border: 1px solid var(--edge);
   border-radius: 999px;
@@ -195,7 +196,9 @@ button {
 }
 
 #toggle:hover,
-#toggle:focus-visible {
+#toggle:focus-visible,
+.actions button:hover,
+.actions button:focus-visible {
   border-color: var(--accent);
   color: var(--ink);
 }
@@ -270,7 +273,8 @@ button {
 
 /* the chosen part rises off the plate. The flat paths stay on it. */
 .inst.is-active { transform: translateY(-16px); }
-.inst:has(.flat) { transform: none; }
+.inst:has(.flat),
+.inst:has(.arm) { transform: none; }
 
 .inst polygon {
   stroke: rgba(176, 168, 255, 0.6);
@@ -282,6 +286,18 @@ button {
 .inst .front { fill: #100f1b; }
 .inst .flat { fill: #17162a; stroke: rgba(176, 168, 255, 0.35); }
 .inst .head { fill: rgba(176, 168, 255, 0.6); stroke: none; }
+
+/* the light on its way back to the text */
+.courier {
+  fill: none;
+  stroke-dasharray: 3 200;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+
+.courier.core { stroke: #f2f0ff; stroke-width: 3; }
+.courier.glow { stroke: var(--accent); stroke-width: 11; stroke-opacity: 0.4; }
 
 .inst.is-hover polygon { stroke: var(--accent-hi); }
 .inst.is-hover .top { fill: #2b2850; }
@@ -325,7 +341,6 @@ button {
 .inst.is-active image { opacity: 1; }
 .has-active .inst:not(.is-active):not(.is-hover) image { opacity: 0.5; }
 .inst image:not([href]) { opacity: 0; }         /* it goes on softly once it has been drawn */
-.stage.is-moving .ends { transition: none; }    /* this light may be on the move, see draw() */
 
 /* the edges of the glass, over the light */
 .rim {
@@ -340,6 +355,22 @@ button {
 .is-hover .rim,
 .is-active .rim { stroke: #e4dfff; }
 .has-active .inst:not(.is-active):not(.is-hover) .rim { stroke: rgba(184, 176, 255, 0.55); }
+
+/* the bar the next token was drawn from */
+.has-active .inst:not(.is-active):not(.is-hover) .is-drawn { opacity: 1; }
+.has-active .inst:not(.is-active):not(.is-hover) .rim.is-drawn { stroke: #f2f0ff; stroke-width: 1.8; }
+
+/* the arm that fetches that token: tubes of dark glass, each with a strand of light in it */
+.arm path { fill: none; stroke-linecap: round; stroke-linejoin: round; }
+.arm .edge { stroke: #b8b0ff; }
+.arm .glass { stroke: #131129; }
+.arm .core { stroke: var(--accent); }
+.arm .claw { stroke: #b8b0ff; stroke-width: 2.8; }
+.arm text { fill: #f2f0ff; font: 600 20px var(--mono); }
+.is-hover .arm :is(.edge, .claw),
+.is-active .arm :is(.edge, .claw) { stroke: #e4dfff; }
+.is-active .arm .core { stroke: var(--accent-hi); }
+.has-active .inst:not(.is-active):not(.is-hover) .arm { opacity: 0.55; }
 
 .heat image { image-rendering: pixelated; }     /* one square per number, with sharp edges */
 
@@ -737,6 +768,24 @@ select {
   border-radius: 3px;
   padding: 1px 0;
 }
+
+/* ---- the model at work: its text, its buttons, the ruler of a draw ---- */
+
+.story .is-new { color: var(--accent-hi); }
+.story .is-special { margin: 0 2px; padding: 0 4px; border: 1px solid var(--accent); border-radius: 4px; font: 10px var(--mono); }
+.story .is-latest { background: var(--accent); color: #fff; border-radius: 3px; }
+
+.actions { display: flex; flex-wrap: wrap; gap: 10px; }
+
+.ruler { display: block; width: 100%; height: auto; overflow: visible; cursor: crosshair; }
+.ruler .piece { fill: #338ced; transition: x 0.25s, width 0.25s; }
+.ruler .is-odd { fill: #2568b4; }                /* two shades in turn, so that neighbours can be told apart */
+.ruler .piece.is-picked { fill: var(--accent-hi); }
+.ruler .pointer { transition: transform 0.25s cubic-bezier(0.2, 0.7, 0.2, 1); }
+.ruler .pointer path { fill: var(--ink); }
+.ruler .pointer .needle { fill: none; stroke: var(--ink); stroke-width: 1.5; }
+.ruler .pointer text { fill: var(--ink); font: 600 15px var(--mono); }
+.ruler .tick { fill: var(--ink-3); font: 11px var(--mono); }
 
 .tiles.tall .is-example { box-shadow: inset 0 -2px 0 var(--accent); }
 
