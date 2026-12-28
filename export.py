@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from prepare import DATA
-from train import CHECKPOINTS, RUN, evaluate
+from train import BATCH_SIZE, CHECKPOINTS, CONTEXT, LEARNING_RATE, MOMENTS, RUN, evaluate, fit
 from wgpt.embedding import Embedding
 from wgpt.linear import Linear
 from wgpt.loss import CrossEntropyLoss
@@ -24,6 +24,7 @@ REPO = "https://github.com/Walid-Idrissi-Labs/wGPT/blob/main/"
 ROOT = Path(__file__).resolve().parent
 SEED = 0                    # the same seed gives the same starting numbers on every run
 EXAMPLE = 24                # how many tokens of the training text the page follows through every part
+WRITING_SEED = 1            # the luck the model writes with at each moment of its training. With this one no moment draws END, so each writes its full length
 
 
 def link(thing):
@@ -82,13 +83,43 @@ pairs = follows(train, config.vocab_size)                                  # how
 # ---- the training run that train.py kept: the model at each of its moments ----
 assert (CHECKPOINTS / f"{RUN}.npz").exists(), "no kept run yet: run train.py first"
 run = np.load(CHECKPOINTS / f"{RUN}.npz")
+assert run["steps"].tolist() == list(MOMENTS), "the kept run is not the one train.py makes now: run train.py again"
+
+
+def model_at(moment):
+    """The model as it was at one moment of the training run."""
+    model = GPT(config, np.random.default_rng(SEED))
+    for n, (layer, name) in enumerate(model.parameters()):
+        getattr(layer, name)[...] = run[f"table{n}"][moment]               # the copy kept of each table, in the order train.py kept them
+    return model
+
+
+# ---- the run itself, moment by moment: the two losses, what the model wrote then, and one thing it learned ----
+q, u = (int(token) for token in tokenizer.encode("qu"))                    # in English "u" follows "q". How sure of that is the model?
+moments = []
+for moment, steps in enumerate(run["steps"]):
+    then = model_at(moment)
+    wrote = then.generate(train[:EXAMPLE], 60, np.random.default_rng(WRITING_SEED))[EXAMPLE:]       # the same seed every time: the same luck, another model
+    sure = softmax(then.forward(np.array([[q]]))[0, 0])[u]                 # the chance it gives "u" after "q"
+    moments.append([int(steps), round(float(run["train_loss"][moment]), 4), round(float(run["valid_loss"][moment]), 4), wrote.tolist(), round(float(sure), 4)])
+assert all(len(row[3]) == 60 for row in moments), "a moment drew END and wrote less: try another WRITING_SEED"
+training = {                                                               # the same for every model the page shows: it tells of the run, not of one moment
+    "code": link(fit),
+    "facts": [
+        ["steps", f"{MOMENTS[-1]:,}"],
+        ["pieces of text in a step", str(BATCH_SIZE)],
+        ["tokens in a piece", str(CONTEXT)],
+        ["tokens read in all", f"{MOMENTS[-1] * BATCH_SIZE * CONTEXT:,}"],
+        ["step size", f"{LEARNING_RATE:g}"],
+    ],
+    "moments": moments,                                                    # steps taken, loss on the training text, loss on unseen text, the tokens written after the example, the chance of the second token of the pair after the first
+    "pair": [q, u],
+}
 
 
 def page_at(moment):
     """Everything the page shows, for the model as it was at one moment of the training run."""
-    model = GPT(config, np.random.default_rng(SEED))
-    for n, (layer, name) in enumerate(model.parameters()):
-        getattr(layer, name)[...] = run[f"table{n}"][moment]               # the copy kept of each table, in the order train.py kept them
+    model = model_at(moment)
     embedding, unembedding = model.embedding, model.unembedding
     trained = int(run["steps"][moment])                                    # how many steps of training this model has behind it
 
@@ -149,8 +180,8 @@ def page_at(moment):
             "code": link(Tokenizer.encode),
             "facts": [
                 ["tokens in the training text", f"{len(train):,}"],
-                ["tokens in the validation text", f"{len(valid):,}"],
-                ["unknown tokens in validation", str(count(valid, tokenizer.tokens.index(UNKNOWN)))],
+                ["tokens in the unseen text", f"{len(valid):,}"],
+                ["unknown tokens in the unseen text", str(count(valid, tokenizer.tokens.index(UNKNOWN)))],
             ],
             "sample": [[tokenizer.tokens[i], int(i)] for i in train[:60]],
         },
@@ -222,7 +253,7 @@ def page_at(moment):
             "code": link(CrossEntropyLoss),
             "facts": [
                 ["loss on the example", f"{measure(train[:EXAMPLE + 1]):.4f}"],
-                ["loss on validation text", f"{held:.4f}"],
+                ["loss on unseen text", f"{held:.4f}"],
                 ["loss with no idea at all", f"{np.log(config.vocab_size):.4f}"],
                 ["numbers to learn", "0"],
             ],
@@ -262,6 +293,7 @@ def page_at(moment):
             # the page takes real steps with a copy of the model. It must land where ours does: the step size, how many steps, the loss after them
             "checks": [[rate, steps, round(loss_after(rate, steps), 6)] for rate, steps in [(1, 1), (20, 1), (50, 1), (1, 10)]],
         },
+        "training": training,
         "next": {
             "code": link(GPT.generate),
             "facts": [

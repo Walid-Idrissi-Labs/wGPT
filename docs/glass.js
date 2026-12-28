@@ -70,6 +70,12 @@ const HOLDS = {
   },
   // its one setting: the size of a step
   optimizer: () => ({ letter: String(stepSize) }),
+  // The training run as a flight of stairs, one for each moment that was kept. Each is as high as the loss still was above the lowest
+  // this model can reach: 1 for the first, and 0 where nothing is left to gain.
+  training({ moments }) {
+    const losses = moments.map(([, , unseen]) => unseen), lowest = Math.min(DATA.loss.levels.at(-1)[1], ...losses);
+    return { stairs: losses.map((loss) => (loss - lowest) / (losses[0] - lowest)) };
+  },
   // the token the arm has put there
   next: () => ({ letter: glyph(fetched.token) }),
 };
@@ -107,7 +113,7 @@ function glass(held, box) {
   strands.lineWidth = 0.8;
   for (const p of [[thick, back, 0], [0, front, 0], [0, back, height]]) line(strands, at(0, back, 0), at(...p));
 
-  const draw = held.words ? drawWords : held.letter ? drawLetter : held.level === undefined ? drawStrands : drawBar;
+  const draw = held.words ? drawWords : held.letter ? drawLetter : held.stairs ? drawStairs : held.level === undefined ? drawStrands : drawBar;
   const move = draw(held, { ...box, wall, strands, ends });
 
   // The lights spill a little: the picture over itself, made small and then large again. That is a blur every browser has.
@@ -257,4 +263,24 @@ function drawBar({ level, sign }, { thick, height, back, front, wall, strands, e
   write(ends, sign, [thick - wall, middle, top + SIGN / 2], [0, -1, 0], [0, 0, -1], 0.34 * Math.min(1, 1.6 / sign.length), "#f2f0ff", "center");
   const foot = at(thick / 2, middle, wall)[1];
   return (left) => "matrix(1 0 0 " + (1 - left).toFixed(3) + " 0 " + (left * foot).toFixed(1) + ")";
+}
+
+const SOLE = 0.22;                               // how high the lowest stair is, so that there is a stair to see where nothing is left to gain
+const stairTop = (share, height) => SOLE + share * (height - SOLE);
+
+// Stairs from left to right, and in each a strand of light as long as the stair is high. The light rises from the foot.
+function drawStairs({ stairs }, { thick, height, back, front, strands, ends }) {
+  const wide = thick / stairs.length, foot = 0.07, middle = (back + front) / 2;
+  stairs.forEach((share, i) => {
+    const x = (i + 0.5) * wide, top = stairTop(share, height) - foot, a = at(x, middle, foot), b = at(x, middle, top);
+    strand(strands, a, b, 0.05, "rgba(143, 124, 255, 0.3)");               // unlit, for the moments still to come
+    const light = ends.createLinearGradient(...a, ...b);
+    light.addColorStop(0, see(rgb(POS), 0.15));
+    light.addColorStop(1, see(rgb(POS), 0.75));
+    strand(ends, a, b, 0.11, light);
+    dot(ends, [x, middle, top], [1, 0, 0], [0, 1, 0], 0.8 * wide, 0.8 * wide, rgb(POS));
+  });
+  // on the way the picture is flattened onto the line along the feet, which slopes on the screen
+  const [x0, y0] = at(0, middle, foot), slope = at(1, 0, 0)[1] / at(1, 0, 0)[0];
+  return (left) => "matrix(1 " + (left * slope).toFixed(4) + " 0 " + (1 - left).toFixed(3) + " 0 " + (left * (y0 - slope * x0)).toFixed(1) + ")";
 }

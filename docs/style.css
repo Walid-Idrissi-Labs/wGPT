@@ -437,6 +437,11 @@ button {
 .has-active .inst:not(.is-active):not(.is-hover) .is-marked { opacity: 1; }
 .has-active .inst:not(.is-active):not(.is-hover) .rim.is-marked { stroke: #f2f0ff; stroke-width: 1.8; }
 
+/* the light that walks down the stairs of the training run */
+.walker .glow { fill: var(--accent); fill-opacity: 0.45; }
+.walker .core { fill: #f2f0ff; }
+.has-active .inst:not(.is-active):not(.is-hover) .walker { opacity: 0.55; }
+
 /* the arm that fetches that token: tubes of dark glass, each with a strand of light in it */
 .arm path { fill: none; stroke-linecap: round; stroke-linejoin: round; }
 .arm .edge { stroke: #b8b0ff; }
@@ -930,6 +935,154 @@ select {
 .levels .is-model b { color: var(--ink); }
 .levels .is-model .meter { background: var(--accent-hi); }
 
+/* ---- the training loop: what the model writes, and one time axis for all that is known of the run ---- */
+
+/* one step as a ring. Its light is a picture that turns behind the words: only the turning costs anything, and that next to nothing */
+.cycle {
+  position: relative;
+  overflow: hidden;
+  width: fit-content;
+  padding: 2px;
+  border-radius: 23px;
+  background: var(--edge);
+}
+
+.cycle::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 110%;
+  aspect-ratio: 1;
+  margin: -55% 0 0 -55%;
+  background: conic-gradient(transparent 70%, var(--accent) 94%, var(--accent-hi));
+  animation: turn 3s linear infinite;
+}
+
+@keyframes turn { to { transform: rotate(1turn); } }
+
+#panel-flow .cycle .caption {
+  position: relative;
+  margin: 0;
+  padding: 13px 18px;
+  border-radius: 21px;
+  background: var(--page);
+}
+
+.run-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.run-count,
+.run-head button { white-space: nowrap; }
+.run-count { color: var(--ink-2); font-size: 20px; line-height: 1.3; font-variant-numeric: tabular-nums; }
+.run-count b { color: var(--ink); font-size: 32px; font-weight: 600; }
+.run-head + .key { margin-top: 2px; font-variant-numeric: tabular-nums; }
+.run-head button { border-color: var(--accent); color: var(--ink); }      /* the one thing to press here */
+
+/* the screen: a tile for each letter, with as much light as it fits after the one before it */
+.wrote {
+  display: grid;
+  grid-template-columns: repeat(30, minmax(0, 1fr));
+  gap: 3px 2px;
+}
+
+.wrote span {
+  height: 28px;
+  border-radius: 4px;
+  background: color-mix(in srgb, #338ced calc(var(--fit) * 85%), #181628);
+  color: color-mix(in srgb, #fff calc(var(--fit) * 100%), var(--ink-3));
+  font: 15px/28px var(--mono);
+  text-align: center;
+}
+
+.wrote span:empty { visibility: hidden; }
+.wrote .is-special { font-size: 8px; }
+
+/* The time axis. In the pictures, 566 units wide, the first moment stands at 44 and the last at 554. --at runs from 0 to 1 between them */
+.run {
+  --from: 7.774%;
+  --over: 90.106%;
+  --half: 2.65%;                      /* from the middle of a moment to halfway the next */
+  margin-top: 14px;
+}
+
+/* so that the middle of its knob stands on the moment */
+.run input[type="range"] { width: calc(var(--over) + 18px); margin-left: calc(var(--from) - 9px); }
+.run-tracks { position: relative; isolation: isolate; cursor: pointer; user-select: none; -webkit-user-select: none; touch-action: pan-y; }
+.run-tracks svg { cursor: inherit; }           /* all of it can be pressed */
+.run-tracks .caption { position: relative; z-index: 1; margin: 12px 0 6px; }
+.run-tracks .caption:first-child { margin-top: 4px; }
+
+/* the moment on view is a band of light through all that is known, and what comes after it lies in the dark */
+.run-tracks::before,
+.run-tracks::after { content: ""; position: absolute; bottom: 0; pointer-events: none; }
+
+.run-tracks::before {
+  z-index: -1;
+  top: -10px;
+  left: calc(var(--from) + var(--at) * var(--over) - var(--half));
+  width: calc(2 * var(--half));
+  background: linear-gradient(rgba(143, 124, 255, 0.34), rgba(143, 124, 255, 0.12));
+}
+
+.run-tracks::after {
+  top: 0;
+  right: -1%;
+  left: calc(var(--from) + var(--at) * var(--over) + var(--half));
+  background: var(--page);
+  opacity: 0.62;
+}
+
+.run-chart { position: relative; }
+.run-chart .line { stroke: var(--ink); stroke-linejoin: round; }
+.run-chart .is-behind { stroke: var(--accent); stroke-width: 7; stroke-opacity: 0.42; stroke-linecap: round; }
+.run-chart .strands-up { fill: none; stroke: #338ced; stroke-width: 7; stroke-linecap: round; stroke-opacity: 0.4; }      /* the strands of the stairs in the drawing */
+.run-chart .is-mark { stroke-opacity: 0.45; }
+
+/* the words of a level, over its line and over the dark */
+.run-chart span {
+  position: absolute;
+  z-index: 1;
+  right: 2.12%;
+  transform: translateY(calc(-100% - 2px));
+  color: var(--ink-3);
+  font: 11px/1.3 var(--mono);
+  text-shadow: 0 0 3px var(--page), 0 0 3px var(--page);      /* a line behind them does not run through them */
+}
+
+.run-chart .is-under { transform: translateY(3px); }
+.curve .glow { fill: var(--accent); fill-opacity: 0.45; }
+.curve .core { fill: #f2f0ff; }
+
+.run-ticks { position: relative; height: 18px; color: var(--ink-3); font: 11px/18px var(--mono); }
+.run-ticks span { position: absolute; left: calc(var(--from) + var(--at) * var(--over)); transform: translateX(-50%); }
+.run-ticks .is-last { right: 0; left: auto; transform: none; }      /* it ends where its moment ends, and not in the margin */
+
+/* the acts of the run, each as long as it lasts */
+.run-acts {
+  display: grid;
+  gap: 4px;
+  width: calc(var(--over) + 2 * var(--half));
+  margin: 8px 0 0 calc(var(--from) - var(--half));
+  color: var(--ink-3);
+  font-size: 13px;
+  line-height: 1.35;
+}
+
+.run-acts span { padding-top: 6px; border-top: 2px solid var(--edge); }
+.run-acts .is-now { border-color: var(--accent); color: var(--ink); }
+.run + .key { min-height: 3.2em; color: var(--ink-2); }      /* two lines, so that what is below stays where it is */
+
+/* words that need a second line are shared out over the two: no number and no word stands there alone */
+.run-head ~ .caption,
+.wrote + .key,
+.run + .key,
+.run-tracks .caption { text-wrap: balance; }
+
 /* ---- the temperature slider, and the table that follows the steps of softmax ---- */
 
 /* drawn by us, because every browser draws a slider in its own way and some hide the track on a dark page */
@@ -973,7 +1126,7 @@ input[type="range"]:focus-visible::-moz-range-thumb { background: var(--accent-h
   font-size: 13px;
 }
 
-.caption b { color: var(--ink); font-weight: 400; }
+.caption b { color: var(--ink); font-weight: 400; text-transform: none; }      /* a letter on show stays as it is: "u" is another token than "U" */
 
 .steps {
   width: 100%;
@@ -1031,6 +1184,8 @@ input[type="range"]:focus-visible::-moz-range-thumb { background: var(--accent-h
 .heat .hover-cell { transition: none; }
 .bars .bar { transition: y 0.35s cubic-bezier(0.2, 0.7, 0.2, 1), height 0.35s cubic-bezier(0.2, 0.7, 0.2, 1), fill 0.35s; }
 .column-mark span { transition: left 0.22s; }
+.wrote span { transition: background 0.25s, color 0.25s; }
+.run-acts span { transition: border-color 0.25s, color 0.25s; }
 .columns button { transition: border-color 0.2s, background 0.2s, color 0.2s; }
 
 #panel-code {
@@ -1134,6 +1289,15 @@ input[type="range"]:focus-visible::-moz-range-thumb { background: var(--accent-h
   .controls .note { display: none; }   /* the hint speaks of the wheel on the left, which is a row of names here */
   #panel { padding: 20px 20px 0; }
 
+  /* the pictures of the run shrink with the screen, their words do not */
+  .run-chart .tick { font-size: clamp(11px, 31px - 3.6vw, 16px); }
+  .run-chart span { font-size: 10px; }
+  .run-chart span:nth-child(3) { width: 46%; text-align: right; }      /* the middle one in two lines: in one it would lie on the curve */
+  .run-count b { font-size: 26px; }
+  #panel-flow .cycle .caption { padding: 13px 14px; }
+  .wrote span { height: 24px; font-size: 13px; line-height: 24px; }
+  .wrote .is-special { font-size: 6px; }
+
   /* a finger needs 24px: the row of tokens gets wider than the screen and scrolls sideways, with the picture under it */
   .columns { --token-min: 24px; overflow-x: auto; }
   .columns button { min-height: 24px; }
@@ -1141,5 +1305,6 @@ input[type="range"]:focus-visible::-moz-range-thumb { background: var(--accent-h
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; }
-  .flow-arrow::after { animation: none; }
+  .flow-arrow::after,
+  .cycle::before { animation: none; }
 }

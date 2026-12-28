@@ -71,6 +71,10 @@ const PARTS = [
   { id: "optimizer", name: "optimizer", kind: "training", takes: "backprop", learns: LEARNED,
     line: "nudges every number a little",
     about: "Moves every number in the model a small step in the direction that lowers the loss. Repeated many thousands of times, that is all learning is." },
+
+  { id: "training", name: "training loop", kind: "training", takes: "text", learns: LEARNED, repeats: ["loss", "backprop", "optimizer"],
+    line: "one small step, thousands of times",
+    about: "One step of training is small: take fresh pieces of the stories, measure the loss, send the blame back, move every number a little. This part repeats that step thousands of times. Nobody tells the model any rule of English: what it knows, it picked up here." },
 ];
 
 // What stands on the plate, left to right: [part id, thickness, height].

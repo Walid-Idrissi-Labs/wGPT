@@ -9,9 +9,12 @@ if (MODELS.length && new URLSearchParams(location.search).has("before")) Object.
 const stepsBehind = ({ trained }) => trained.toLocaleString("en-US") + " steps";
 const nameOf = (model) => (model.trained ? "after " + stepsBehind(model) : "before any training");
 // what the overview says about the model on show, and how to get to the other one
-const whichModel = () => (!MODELS.length ? "" : DATA.trained
+const whichModel = () => (!MODELS.length ? [] : [DATA.trained
   ? " What you see is the model after " + stepsBehind(DATA) + " of training. Switch to \"" + nameOf(MODELS[0]) + "\" to see, in every part, the random numbers it started from."
-  : " What you see is the model before any training, so its numbers mean nothing yet. Switch to \"" + nameOf(MODELS[1]) + "\" to see, in every part, what training made of them.");
+  : " What you see is the model before any training, so its numbers mean nothing yet. Switch to \"" + nameOf(MODELS[1]) + "\" to see, in every part, what training made of them.",
+  " The last part, the ", partLink("training"), ", shows the way from one to the other."]);
+// for the parts that have nothing to learn from the stories: the switch changes nothing there
+const untouched = () => (MODELS.length ? [note("Training does not change this part: it is the same in both models.")] : []);
 // where the numbers of the embedding table come from, for the two views that show them
 const comeFrom = () => (DATA.trained ? "These numbers were random at first. Training has changed them in " + stepsBehind(DATA) + "."
   : "These numbers are random: this model has had no training.");
@@ -29,6 +32,14 @@ const note = (text) => {
   p.className = "key";
   p.textContent = text;
   return p;
+};
+
+// a box with a class for the stylesheet, and what is in it
+const block = (className, ...nodes) => {
+  const div = document.createElement("div");
+  div.className = className;
+  div.append(...nodes);
+  return div;
 };
 
 const SHOWN = { " ": "␣", "\n": "↵" };            // characters you cannot see, drawn as symbols
@@ -79,6 +90,14 @@ const svgNode = (tag, attrs = {}) => {
   const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
   for (const k in attrs) el.setAttribute(k, attrs[k]);
   return el;
+};
+
+// gives a function that adds a shape, or some words, to a drawing
+const drawOn = (svg) => (tag, attrs, words) => {
+  const node = svgNode(tag, attrs);
+  if (words !== undefined) node.textContent = words;
+  svg.append(node);
+  return node;
 };
 
 // diverging scale: red below zero, grey at zero, blue above
@@ -447,8 +466,8 @@ const probabilities = () => DATA.logits.table.map((scores) => softmax(scores, te
 // ---- the model at work: it writes on from the example ----
 
 // The model as it is today: the vector of the last token, times the weights, plus the bias. One score per token that could follow.
-const scoresAfter = (ids) => {
-  const vector = DATA.embedding.table[ids.at(-1)], { weight, bias } = DATA.unembedding;
+const scoresAfter = (ids, model = DATA) => {
+  const vector = model.embedding.table[ids.at(-1)], { weight, bias } = model.unembedding;
   return bias.map((b, j) => vector.reduce((sum, v, c) => sum + v * weight[c][j], b));
 };
 // the token under a point from 0 to 1, when the probabilities lie side by side on a ruler of that length
@@ -552,11 +571,33 @@ const lossAfter = (size, steps) => {
   return lossesAfter.get(key);
 };
 
+// ---- the training loop: the model at the moments of its training that were kept ----
+
+// Which of these moments the visitor looks at. At first, and when the other model comes, it is that of the model on show.
+const ownMoment = () => DATA.training.moments.findIndex(([steps]) => steps === DATA.trained);
+let moment = typeof DATA === "undefined" ? 0 : ownMoment();
+let replayed = false;                            // the run has been played, or the visitor has gone through it: it does not start by itself again
+// The chances the trained model gives after a token, whichever model is on show. They never change, so they are kept.
+const expected = new Map();
+const chancesAfter = (id) => {
+  if (!expected.has(id)) expected.set(id, softmax(scoresAfter([id], MODELS.at(-1)), 1).chances);
+  return expected.get(id);
+};
+// How well each token of a text fits after the one before it: 1 for the token the trained model finds likeliest there, 0.5 for one half as likely.
+const fitsOf = (ids) => ids.map((id, i) => {
+  const chances = chancesAfter(i ? ids[i - 1] : exampleIds().at(-1));      // the text goes on from the example
+  return chances[id] / Math.max(...chances);
+});
+// a number that stands among the facts of a part
+const factOf = (id, label) => Number(DATA[id].facts.find(([name]) => name === label)[1].replaceAll(",", ""));
+
 // Puts one of the two models on show. Whatever was worked out from the numbers of the other one, and kept, must go here.
 // What the visitor chose stays: the token, the temperature, the step size.
 const putOnShow = (model) => {
   Object.assign(DATA, model);
   worked = practice = null;
+  moment = ownMoment();
+  if (active?.id === "training") replayed = true;       // the switch is a way through the run too
   lossesAfter.clear();
   startOver(DATA.next.checks[0][0][0]);
 };
@@ -567,12 +608,7 @@ const lineChart = (top, marks) => {
   const W = 566, LEFT = 44, TOP = 16, WIDE = W - LEFT - 12, TALL = 132;
   const y = (v) => TOP + (1 - (v <= top ? v : top) / top) * TALL, at = (x, v) => (LEFT + x * WIDE).toFixed(1) + " " + y(v).toFixed(1);
   const svg = svgNode("svg", { class: "bars curve", viewBox: "0 0 " + W + " " + (TOP + TALL + 24), role: "img", style: "cursor: auto" });     // nothing to point at here
-  const add = (tag, attrs, words) => {
-    const node = svgNode(tag, attrs);
-    if (words !== undefined) node.textContent = words;
-    svg.append(node);
-    return node;
-  };
+  const add = drawOn(svg);
   for (const v of [0, ...marks]) {
     add("line", { class: v ? "tick-line is-mark" : "tick-line is-zero", x1: LEFT, x2: LEFT + WIDE, y1: y(v), y2: y(v) });
     add("text", { class: "tick", x: LEFT - 6, y: y(v) }, v ? v.toFixed(2) : "0");
@@ -615,17 +651,77 @@ const blameColour = (v) => {
   return rgb(UNLIT.map((dark, i) => Math.round(dark + (end[i] - dark) * t)));
 };
 
+// How well a letter fits, as light: from dark to blue. The square root lets a little show already. No letter, no light
+const fitColour = (fit) => (fit === undefined ? "transparent" : rgb(UNLIT.map((dark, i) => Math.round(dark + (POS[i] - dark) * Math.sqrt(fit)))));
+
+// What the model wrote, a tile for each letter with as much light as it fits.
+const letterTiles = (count) => {
+  const node = block("wrote");
+  node.setAttribute("role", "img");
+  const tiles = Array.from({ length: count }, () => node.appendChild(document.createElement("span")));
+  let before = performance.now();
+  const show = (ids, fits) => {
+    // a letter that changes turns over, one after another from left to right. Not when one text follows another in a rush, as under a slider
+    const now = performance.now(), calm = !still && now - before > 250;
+    before = now;
+    tiles.forEach((tile, i) => {
+      const sign = i < ids.length ? glyph(ids[i]) : "", other = tile.textContent !== sign;
+      tile.textContent = sign;
+      tile.className = ids[i] < 2 ? "is-special" : "";
+      tile.style.setProperty("--fit", Math.sqrt(fits[i] ?? 0).toFixed(2));
+      if (other && calm) tile.animate([{ transform: "rotateX(-85deg)", opacity: 0.3 }, { transform: "none", opacity: 1 }],
+        { duration: 240, delay: i % 30 * 6, easing: "ease-out", fill: "backwards" });
+    });
+  };
+  return { node, show };
+};
+
+// The time axis of the training run, the same for every picture of it: how wide the picture is, where the first moment stands, how far it is to the last.
+const AXIS = { wide: 566, from: 44, over: 510 };
+// Lines through the moments of the run, from `low` at the foot to `high`. A strand of light stands under the last line at each moment, any other line lies
+// behind it, wide and faint. levels: [the words, the value] of a line across, dashed if it has words. to(i) puts the dot on the line at a moment.
+const runChart = (tall, low, high, lines, levels, write) => {
+  const TOP = 14, H = TOP + tall + 16, values = lines.at(-1), right = AXIS.from + AXIS.over;
+  const x = (i) => AXIS.from + AXIS.over * i / (values.length - 1), y = (v) => TOP + (1 - (v - low) / (high - low)) * tall;
+  const svg = svgNode("svg", { class: "bars curve", viewBox: "0 0 " + AXIS.wide + " " + H, role: "img" }), add = drawOn(svg), node = block("run-chart", svg);
+  for (const [words, v] of levels) {
+    add("line", { class: words ? "tick-line is-mark" : "tick-line", x1: AXIS.from, x2: right, y1: y(v), y2: y(v) });
+    add("text", { class: "tick", x: AXIS.from - 6, y: y(v) }, write(v));
+    if (!words) continue;
+    const label = node.appendChild(document.createElement("span"));        // not in the picture, so that it stays readable on a small screen
+    label.textContent = words;
+    label.className = v === low ? "is-under" : "";                         // out of the way of the line, which ends there
+    label.style.top = 100 * y(v) / H + "%";
+  }
+  add("path", { class: "strands-up", d: values.map((v, i) => "M" + x(i) + " " + y(v).toFixed(1) + "V" + y(low)).join("") });
+  lines.forEach((line, n) => add("path", { class: line === values ? "line" : "line is-behind", d: "M" + line.map((v, i) => x(i) + " " + y(v).toFixed(1)).join("L") }));
+  const light = [["glow", 8], ["core", 3.5]].map(([name, r]) => add("circle", { class: name, r }));
+  const to = (i) => light.forEach((dot) => { dot.setAttribute("cx", x(i)); dot.setAttribute("cy", y(values[i])); });
+  return { node, svg, to };
+};
+// The writing at every moment as a small mosaic of light, on the same axis: six letters in a row, and the width of one to the next mosaic.
+const runMosaics = (all) => {
+  const PER = 6, cell = AXIS.over / (all.length - 1) / (PER + 1), rows = Math.ceil(Math.max(...all.map((fits) => fits.length)) / PER);
+  return heatGrid(rows, all.length * (PER + 1) - 1, cell, cell, AXIS.from - PER / 2 * cell, fitColour,
+    (r, c) => (c % (PER + 1) < PER ? all[Math.floor(c / (PER + 1))][r * PER + c % (PER + 1)] : undefined)).svg;
+};
+// The run in three acts: [the name, the first moment, what happens]. Until the model beats one that only knows how common each token is, it may not have looked
+// at the last token at all. The last act begins when almost nothing is left to gain: 2 in 100 of all that there was.
+const actsOf = (losses, noIdea, common, floor) => {
+  const [often, next] = DATA.text.alphabet.map(([ch]) => NAMED[ch] || '"' + ch + '"');
+  return [
+    ["first: which tokens are common", 0, "It is finding out which tokens are common, such as " + often + " and " + next + ". Its guess is still about the same, whatever token came last."],
+    ["then: what follows what", losses.findIndex((loss) => loss < common), "Now the last token counts: it is finding out what tends to follow each one. The common tokens come first."],
+    ["last: the rare cases", losses.findIndex((loss) => loss - floor < 0.02 * (noIdea - floor)), "The loss hardly falls any more, but the model still learns: the rare cases come last."],
+  ].filter(([, from]) => from >= 0);
+};
+
 // How a probability becomes a surprise: minus its logarithm, as a curve. A dot for each token of the example, and a ring round the picked one.
 const surpriseCurve = (count, noIdea) => {
   const W = 566, LEFT = 44, TOP = 16, WIDE = W - LEFT - 12, TALL = 132, MOST = 7;      // a surprise above MOST is drawn at the top
   const x = (p) => LEFT + p * WIDE, y = (s) => TOP + (1 - Math.min(s, MOST) / MOST) * TALL;
   const svg = svgNode("svg", { class: "bars curve", viewBox: "0 0 " + W + " " + (TOP + TALL + 24), role: "img" });
-  const add = (tag, attrs, words) => {
-    const node = svgNode(tag, attrs);
-    if (words !== undefined) node.textContent = words;
-    svg.append(node);
-    return node;
-  };
+  const add = drawOn(svg);
   add("line", { class: "tick-line is-zero", x1: LEFT, x2: x(1), y1: y(0), y2: y(0) });
   add("line", { class: "tick-line is-mark", x1: LEFT, x2: x(1), y1: y(noIdea), y2: y(noIdea) });
   for (const s of [0, noIdea]) add("text", { class: "tick", x: LEFT - 6, y: y(s) }, s ? s.toFixed(2) : "0");
@@ -687,15 +783,17 @@ const CHIP = {
   probabilities: () => chipGrid(probabilities(), 1.5, "The probabilities for the example: ", "probabilities", chanceColour),
 };
 
-// a part's name as a button that shows that part
-const partLink = (id) => {
+// some words as a button that does something
+const actionLink = (words, onClick) => {
   const b = document.createElement("button");
   b.type = "button";
   b.className = "flow-link";
-  b.textContent = PARTS.find((p) => p.id === id).name;
-  b.addEventListener("click", () => select(id));
+  b.textContent = words;
+  b.addEventListener("click", onClick);
   return b;
 };
+// a part's name as a button that shows that part
+const partLink = (id) => actionLink(PARTS.find((p) => p.id === id).name, () => select(id));
 
 // a caption with nodes after its text
 const heading = (text, ...nodes) => {
@@ -704,8 +802,8 @@ const heading = (text, ...nodes) => {
   return p;
 };
 
-// the names of some parts as links, with commas between them
-const partLinks = (ids) => ids.flatMap((id, i) => [i ? ", " : "", partLink(id)]);
+// the names of some parts as links, with something between them
+const partLinks = (ids, between = ", ") => ids.flatMap((id, i) => [i ? between : "", partLink(id)]);
 
 // where a part sits in the flow: what comes in and what goes out, or who makes and who reads it
 const flow = (part, box) => {
@@ -723,7 +821,11 @@ const flow = (part, box) => {
     box.append(heading("Starts from: ", partLink("loss")), heading("Finds the blame in: ", ...partLinks(part.learns)),
       heading("Read by: ", partLink("optimizer"), DATA.optimizer ? "" : " (not built yet)"));
   } else if (part.id === "optimizer") {
-    box.append(heading("Reads: ", partLink("backprop")), heading("Moves the numbers of: ", ...partLinks(part.learns)));
+    box.append(heading("Reads: ", partLink("backprop")), heading("Moves the numbers of: ", ...partLinks(part.learns)),
+      heading("Repeated by: ", partLink("training")));
+  } else if (part.id === "training") {
+    // what one step goes through, on a ring where a light goes round and round
+    box.append(caption("One step, and then the next"), block("cycle", heading("", ...partLinks([part.takes, ...part.repeats], " → "))));
   } else if (part.kind === "data") {
     const maker = PARTS.find((p) => p.gives === part.id);
     if (maker) box.append(heading("Made by: ", partLink(maker.id)));
@@ -812,7 +914,7 @@ const VIEWS = {
       tiles.appendChild(tile);
     }
     box.append(caption("The " + counts.length + " characters in the text, most common first."), tiles,
-      note("Brighter means more common (log scale)."));
+      note("Brighter means more common (log scale)."), ...untouched());
   },
   tokenizer(data, box) {
     const tokens = data.tokens;
@@ -834,7 +936,7 @@ const VIEWS = {
     show();
     box.append(caption("Try it: type something"), field, row, count);
 
-    box.append(verdict("tokenizer", data.checks, ([text, want]) => String(encode(text, tokens)) === String(want)));
+    box.append(...untouched(), verdict("tokenizer", data.checks, ([text, want]) => String(encode(text, tokens)) === String(want)));
   },
 
   ids(data, box) {
@@ -851,7 +953,8 @@ const VIEWS = {
     const tokens = DATA.tokenizer.tokens;             // the vocabulary: each token's position is its id
     const vocab = tileRow();
     tokens.forEach((t, id) => vocab.appendChild(tokenTile(t, id)));
-    box.append(caption("The " + tokens.length + " tokens and their ids."), vocab);
+    box.append(caption("The " + tokens.length + " tokens and their ids."), vocab,
+      note("The unseen text is other stories, kept apart: the model never trains on them."), ...untouched());
   },
 
   embedding(data, box) {
@@ -1236,8 +1339,8 @@ const VIEWS = {
         V + " for every token, a surprise of " + noIdea.toFixed(2) + "."),
       heading("The loss is the average of the " + T + " surprises: ", total),
       caption("What that number means"), levels,
-      note("Training has one aim: to bring this number down. Our model sees only the last token for now, so over the whole text it cannot get below " + data.levels.at(-1)[1].toFixed(3) + "." +
-        (DATA.trained ? " After " + stepsBehind(DATA) + " it is at " + data.levels[0][1].toFixed(3) + ": almost as low as it can go." : "")),
+      note("The first of these is measured on unseen text: other stories, kept apart, which the model never trains on. Training has one aim: to bring this number down. Our model sees only the last token for now, so over the whole text it cannot get below " +
+        data.levels.at(-1)[1].toFixed(3) + "." + (DATA.trained ? " After " + stepsBehind(DATA) + " it is at " + data.levels[0][1].toFixed(3) + ": almost as low as it can go." : "")),
       ...(temperature === 1 ? [] : [note("The loss is always measured at temperature 1, so nothing here follows the slider in softmax.")]),
       note("In the drawing, the outlined bar is the token that really came. The block of the loss holds a strand for each of the " + T + " surprises, and their average."),
       verdict("loss", data.checks, ([seen, came, want]) =>
@@ -1386,16 +1489,132 @@ const VIEWS = {
       show();
       relight(...LEARNED);
     }]);
+    const byHeart = note("This is learning " + T + " tokens by heart, which is not learning English. For that, every step must see fresh text" +
+      (DATA.trained ? ", as each of the " + stepsBehind(DATA) + " behind this model did" : "") + ". That is the work of the ");
+    byHeart.append(partLink("training"), ".");
 
     box.append(heading("Step size: ", reading), slider, ends,
       caption("The first step, by its size"), curve.svg, first, one,
       caption("Real steps, on a copy of the model"), buttons, path.svg, status,
       caption("Pick a token: what the copy expects after it now. The light bar is the token that really came."), row.node, chart.svg, readout.node, expects,
       note("The dashed lines are the loss before the first of these steps, and " + data.least.toFixed(2) + ", the least this model can reach on these " + T + " tokens."),
-      note("This is learning " + T + " tokens by heart, which is not learning English. For that, every step must see fresh text" +
-        (DATA.trained ? ": each of the " + stepsBehind(DATA) + " behind this model saw other pieces of the stories." : ".")),
+      byHeart,
       note("The other parts of the page show the model itself, not this copy. In the drawing, the blocks of the unembedding and the embedding show the copy while the optimizer is chosen, and its own block shows the step size."),
       verdict("optimizer", data.checks, ([size, steps, want]) => Math.abs(lossAfter(size, steps) - want) < 5e-4));
+    show();
+  },
+
+  training(data, box) {
+    const [steps, onTraining, onUnseen, wrote, sure] = [0, 1, 2, 3, 4].map((n) => data.moments.map((row) => row[n])), end = steps.length - 1;
+    const [q, u] = data.pair, levels = DATA.loss.levels.slice(1), [noIdea, common, floor] = levels.map(([, value]) => value);
+    const inWords = (n) => n.toLocaleString("en-US"), stepsIn = (n) => inWords(n) + (n === 1 ? " step" : " steps");
+    const reading = (words = "") => Object.assign(document.createElement("b"), { textContent: words });
+    const atOnce = factOf("training", "pieces of text in a step") * factOf("training", "tokens in a piece");       // the tokens one step reads
+    const inText = factOf("ids", "tokens in the training text"), inStory = inText / factOf("text", "stories");
+
+    // the screen: how far the training is, and what the model writes then
+    const count = reading(), unit = document.createElement("span"), head = block("run-count", count, unit), read = note(""), screen = letterTiles(Math.max(...wrote.map((ids) => ids.length))), fits = wrote.map(fitsOf);
+
+    // the time axis: a slider, and all that is known of the moments under it
+    const slider = Object.assign(document.createElement("input"), { type: "range", min: 0, max: end, step: 1 });
+    slider.setAttribute("aria-label", "Moment of the training");
+    const loss = runChart(104, floor, noIdea, [onTraining, onUnseen], levels, (v) => v.toFixed(2)), [unseen, seen] = [reading(), reading()];
+    loss.svg.setAttribute("aria-label", "The loss on unseen text falls from " + onUnseen[0].toFixed(2) + " to " + onUnseen[end].toFixed(2) + ", fast at first and then more and more slowly.");
+    const rare = runChart(48, 0, 1, [sure], [["", 1], ["", 0]], (v) => v * 100 + "%"), chance = reading();
+    rare.svg.setAttribute("aria-label", "The chance of " + tokenName(u) + " after " + tokenName(q) + " rises from " + percent(sure[0]) + " to " + percent(sure[end]) + ".");
+    const mosaics = runMosaics(fits);
+    mosaics.setAttribute("aria-label", "What the model wrote at each of the " + steps.length + " moments, as light: dark at first, and brighter towards the end.");
+    const ticks = block("run-ticks", ...steps.flatMap((n, i) => {
+      if (!/^(0|10*)$/.test(n)) return [];           // only 0, 1, 10, 100 and so on
+      const tick = document.createElement("span");
+      tick.textContent = inWords(n);
+      tick.style.setProperty("--at", i / end);
+      tick.classList.toggle("is-last", i === end);
+      return [tick];
+    }));
+    const tracks = block("run-tracks", heading("The loss on unseen text: ", unseen, ", on the training text: ", seen), loss.node,
+      heading("The chance of ", reading(tokenName(u)), " after ", reading(tokenName(q)), ": ", chance), rare.node,
+      caption("What it wrote at each moment"), mosaics, ticks);
+    const acts = actsOf(onUnseen, noIdea, common, floor), names = acts.map(([name]) => Object.assign(document.createElement("span"), { textContent: name }));
+    const actRow = block("run-acts", ...names), story = note(""), film = block("run", slider, tracks, actRow);
+    actRow.style.gridTemplateColumns = acts.map(([, from], n) => (acts[n + 1]?.[1] ?? steps.length) - from + "fr").join(" ");
+    for (const node of [head, read, film, story]) node.setAttribute("aria-live", "off");       // or every moment would be read out while the run is replayed
+
+    const show = () => {
+      const now = steps[moment], tokens = now * atOnce, act = acts.findLastIndex(([, from]) => from <= moment);
+      count.textContent = inWords(now);
+      unit.textContent = now === 1 ? " step" : " steps";
+      read.textContent = now ? inWords(tokens) + " tokens read, about as many as in " + inWords(Number((tokens / inStory).toPrecision(2))) + " stories" : "nothing read yet";
+      screen.show(wrote[moment], fits[moment]);
+      screen.node.setAttribute("aria-label", "After " + stepsIn(now) + " it writes: " + wrote[moment].map(glyph).join(""));
+      slider.value = moment;
+      slider.setAttribute("aria-valuetext", "after " + stepsIn(now) + ", loss " + onUnseen[moment].toFixed(2));
+      film.style.setProperty("--at", moment / end);
+      loss.to(moment);
+      rare.to(moment);
+      unseen.textContent = onUnseen[moment].toFixed(4);
+      seen.textContent = onTraining[moment].toFixed(4);
+      chance.textContent = percent(sure[moment]);
+      names.forEach((name, n) => name.classList.toggle("is-now", n === act));
+      story.textContent = now ? acts[act][2] : "No training yet: every number is random, so it writes noise.";
+      const other = MODELS.find(({ trained }) => trained === now && trained !== DATA.trained);
+      if (other) story.append(" ", actionLink("Show this model in every part", () => {
+        turnTo(other);
+        choices[MODELS.indexOf(other)].focus({ preventScroll: true });     // this link is gone with the old view: the keyboard goes on at the switch, which says the same
+      }));
+    };
+
+    // To a moment: here, and on the stairs in the drawing
+    const go = (to) => { moment = to; replayed = true; show(); run(); };
+    // The run is replayed moment by moment. In the drawing a light goes round the loop from each to the next
+    const WATCH = "Watch it learn", BEAT = 460;      // ms from one moment to the next
+    let coming = 0;                                  // the timer of the next moment, 0 when the run stands still
+    const halt = () => { clearTimeout(coming); coming = 0; button.textContent = WATCH; };
+    const onward = () => {
+      if (!film.isConnected) return;                 // the visitor has gone to another part
+      if (moment === end) return halt();
+      go(moment + 1);
+      sendBlame(BEAT);
+      coming = setTimeout(onward, BEAT);
+    };
+    const play = () => {
+      button.textContent = "Stop";
+      if (moment === end) go(0);
+      coming = setTimeout(onward, BEAT);
+    };
+    const { node: buttons, buttons: [button] } = actionRow([WATCH, () => (coming ? halt() : play())]);
+    slider.addEventListener("input", () => { halt(); go(Number(slider.value)); });
+    const pick = (e) => {                            // everything under the slider can be pressed and dragged too
+      const { left, width } = tracks.getBoundingClientRect();
+      halt();
+      go(Math.round(clamp(((e.clientX - left) / width * AXIS.wide - AXIS.from) / AXIS.over) * end));
+    };
+    tracks.addEventListener("click", pick);
+    tracks.addEventListener("pointermove", (e) => { if (e.buttons) pick(e); });
+    // The first time it is replayed by itself: once the writing can be seen, and the first light has gone round the loop
+    if (!still && !replayed && moment === end) {
+      const eye = new IntersectionObserver(([{ isIntersecting }]) => {
+        if (!isIntersecting) return;
+        eye.disconnect();
+        setTimeout(() => { if (film.isConnected && !replayed) play(); }, touring() ? ROUND : 600);
+      }, { threshold: 1 });
+      eye.observe(screen.node);
+    }
+
+    const gap = Math.max(...onUnseen.map((v, i) => Math.abs(v - onTraining[i]))), letter = DATA.tokenizer.tokens[q], capital = DATA.tokenizer.tokens.indexOf(letter.toUpperCase());
+    const perStep = Math.round(atOnce * new Map(DATA.text.alphabet).get(letter) / inText);     // how many of the tokens in a step are the first of the pair
+    const linked = (words, id) => { const p = note(words); p.append(partLink(id), "."); return p; };
+    box.append(block("run-head", head, ...(still ? [] : [buttons])), read,                    // without motion there is nothing to watch: the slider does it all
+      heading("What it writes after ", reading('"' + DATA.text.start.slice(0, DATA.text.example) + '"')), screen.node,
+      note("The brighter a letter, the better it fits after the one before it."), film, story,
+      note("The loss says how surprised the model is by the token that really comes next. Unseen text is other stories, kept apart: the model never trains on them. The wide line behind is the loss on the text it does train on. The two are never more than " +
+        gap.toFixed(4) + " apart, so the model is not learning the stories by heart."),
+      note(tokenName(q) + " is rare: of the " + inWords(atOnce) + " tokens in a step, about " + perStep + " are " + tokenName(q) + ". So the model learns late what follows it, when the loss hardly moves any more." +
+        (capital < 0 || capital === q ? "" : " " + tokenName(capital) + " is rarer still: even after " + stepsIn(steps[end]) + ", " + tokenName(u) + " gets only " + percent(chancesAfter(capital)[u]) + " there.")),
+      linked("After " + stepsIn(steps[end]) + " it still does not write English. More steps would hardly help: the loss is at " + onUnseen[end].toFixed(4) +
+        ", and a model that sees only the last token cannot get below " + floor.toFixed(4) + ". It has to look further back. That will be the work of ", "attention"),
+      linked("At every moment the same random points are drawn, so only the model differs. A letter is brightest where the trained model finds none likelier. How a point picks a letter is shown in ", "next"),
+      note("The first two of the " + steps.length + " moments are " + stepsIn(steps[1] - steps[0]) + " apart, the last two " + stepsIn(steps[end] - steps[end - 1]) + ": the model changes fastest at the start. In the drawing each is a stair, as high as the loss still is above the lowest this model can reach. The light stands on the one you see here."));
     show();
   },
 
