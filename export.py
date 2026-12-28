@@ -1,8 +1,9 @@
-"""Write docs/data.js: the real numbers the page shows for every part that is built.
+"""Write docs/data.js and docs/before.js: the real numbers the page shows for every part that is built, after training and before it.
 
-Run it with:  uv run python export.py   (after prepare.py)
+Run it with:  uv run python export.py   (after prepare.py and train.py)
 """
 
+import copy
 import inspect
 import json
 from pathlib import Path
@@ -10,7 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from prepare import DATA
-from train import evaluate
+from train import CHECKPOINTS, RUN, evaluate
 from wgpt.embedding import Embedding
 from wgpt.linear import Linear
 from wgpt.loss import CrossEntropyLoss
@@ -75,197 +76,209 @@ first = train[:4096]                                                       # mor
 story = tokenizer.decode(first[:int(np.argmax(first == 0))])               # everything before its end marker
 assert len(story) > EXAMPLE, "the first story is missing or shorter than the example"
 
-# ---- the model as it starts, before any training ----
 config = Config(vocab_size=tokenizer.vocab_size)
-model = GPT(config, np.random.default_rng(SEED))
-embedding, unembedding = model.embedding, model.unembedding
+pairs = follows(train, config.vocab_size)                                  # how often each token follows each other one, over the whole training text
 
-# ---- the start of the training text, pushed through the model one part at a time ----
-start = train[:EXAMPLE]                                                    # the example: the first tokens of the training text
-vectors = embedding.forward(start)                                         # (T, C): one row of the table per token
-logits = unembedding.forward(vectors)                                      # (T, V): for each token, a score per possible next token
-assert np.allclose(logits, model.forward(start[None])[0], atol=1e-7)       # the same numbers the model gives in one go
-scores = rounded(logits, 6)                                                # the page turns these into probabilities itself, so more digits
-
-# ---- the loss: how surprised the model is by the token that really came next ----
-loss = CrossEntropyLoss()
-measure = lambda text: float(loss.forward(model.forward(text[None, :-1]), text[None, 1:]))    # every token but the last is seen, every token but the first is an answer
-held = evaluate(model, valid)                                               # on text it will never train on: the same measurement the training run makes
-pairs = follows(train, config.vocab_size)
-
-# ---- backprop: the blame on every number of the model, for the example ----
-ids, targets = train[None, :EXAMPLE], train[None, 1:EXAMPLE + 1]           # one text, and the same text one token further on
-before = loss.forward(model.forward(ids), targets)
-model.backward(loss.backward())
-size = sum(getattr(layer, name).size for layer, name in model.parameters())
+# ---- the training run that train.py kept: the model at each of its moments ----
+assert (CHECKPOINTS / f"{RUN}.npz").exists(), "no kept run yet: run train.py first"
+run = np.load(CHECKPOINTS / f"{RUN}.npz")
 
 
-# ---- the optimizer: real steps on the example ----
-def loss_after(rate, steps):
-    """The loss on the example after so many steps of this size, starting from the untrained model."""
-    trial = GPT(config, np.random.default_rng(SEED))
-    optimizer = SGD(trial.parameters(), rate)
-    for _ in range(steps):
-        loss.forward(trial.forward(ids), targets)
-        trial.backward(loss.backward())
-        optimizer.step()
-    return float(loss.forward(trial.forward(ids), targets))
+def page_at(moment):
+    """Everything the page shows, for the model as it was at one moment of the training run."""
+    model = GPT(config, np.random.default_rng(SEED))
+    for n, (layer, name) in enumerate(model.parameters()):
+        getattr(layer, name)[...] = run[f"table{n}"][moment]               # the copy kept of each table, in the order train.py kept them
+    embedding, unembedding = model.embedding, model.unembedding
+    trained = int(run["steps"][moment])                                    # how many steps of training this model has behind it
+
+    # ---- the start of the training text, pushed through the model one part at a time ----
+    start = train[:EXAMPLE]                                                    # the example: the first tokens of the training text
+    vectors = embedding.forward(start)                                         # (T, C): one row of the table per token
+    logits = unembedding.forward(vectors)                                      # (T, V): for each token, a score per possible next token
+    assert np.allclose(logits, model.forward(start[None])[0], atol=1e-7)       # the same numbers the model gives in one go
+    scores = rounded(logits, 6)                                                # the page turns these into probabilities itself, so more digits
+
+    # ---- the loss: how surprised the model is by the token that really came next ----
+    loss = CrossEntropyLoss()
+    measure = lambda text: float(loss.forward(model.forward(text[None, :-1]), text[None, 1:]))    # every token but the last is seen, every token but the first is an answer
+    held = evaluate(model, valid)                                               # on text it will never train on: the same measurement the training run makes
+
+    # ---- backprop: the blame on every number of the model, for the example ----
+    ids, targets = train[None, :EXAMPLE], train[None, 1:EXAMPLE + 1]           # one text, and the same text one token further on
+    before = loss.forward(model.forward(ids), targets)
+    model.backward(loss.backward())
+    size = sum(getattr(layer, name).size for layer, name in model.parameters())
+
+    # ---- the optimizer: real steps on the example ----
+    def loss_after(rate, steps):
+        """The loss on the example after so many steps of this size, starting from this model."""
+        trial = copy.deepcopy(model)                                       # so that the model itself stays as it is
+        optimizer = SGD(trial.parameters(), rate)
+        for _ in range(steps):
+            loss.forward(trial.forward(ids), targets)
+            trial.backward(loss.backward())
+            optimizer.step()
+        return float(loss.forward(trial.forward(ids), targets))
+
+    return {
+        "trained": trained,                                                # not a part: which model this page shows
+        "text": {
+            "code": REPO + "prepare.py",
+            "facts": [
+                ["stories", f"{report['kept']:,}"],
+                ["characters", f"{report['characters']:,}"],
+                ["distinct characters", str(len(alphabet))],
+                ["stories dropped while cleaning", str(report["dropped"])],
+            ],
+            "alphabet": alphabet,
+            "start": story,                                                    # the first story of the training text
+            "example": EXAMPLE,                                                # its first tokens are the example the page follows
+        },
+        "tokenizer": {
+            "code": link(Tokenizer),
+            "facts": [
+                ["vocabulary size", str(tokenizer.vocab_size)],
+                ["characters", str(tokenizer.vocab_size - 2)],
+                ["special tokens", "2"],
+            ],
+            "tokens": tokenizer.tokens,                                        # the index is the id
+            "checks": [[text, tokenizer.encode(text).tolist()] for text in checks],   # the page's tokenizer must agree
+        },
+        "ids": {
+            "code": link(Tokenizer.encode),
+            "facts": [
+                ["tokens in the training text", f"{len(train):,}"],
+                ["tokens in the validation text", f"{len(valid):,}"],
+                ["unknown tokens in validation", str(count(valid, tokenizer.tokens.index(UNKNOWN)))],
+            ],
+            "sample": [[tokenizer.tokens[i], int(i)] for i in train[:60]],
+        },
+        "embedding": {
+            "code": link(Embedding),
+            "facts": [
+                ["rows, one per token", str(config.vocab_size)],
+                ["numbers per token", str(config.d_model)],
+                ["numbers in the table", f"{embedding.weight.size:,}"],
+            ],
+            "scale": largest(embedding.weight),
+            "table": rounded(embedding.weight, 6),                             # (V, C): one row per token. 6 decimals, because the page does its own sums with these
+        },
+        "vectors": {
+            "code": link(Embedding.forward),
+            "facts": [
+                ["tokens shown", str(len(start))],
+                ["numbers per token", str(config.d_model)],
+                ["numbers in all", f"{vectors.size:,}"],
+            ],
+            "sheets": 1,                                                       # of the "vectors" sheets in the drawing, only the first exists so far
+            "scale": largest(embedding.weight),                                # the same range as the table the vectors come from
+            "tokens": start.tolist(),
+            "table": rounded(vectors, 6),                                      # (T, C): one row per token of the text, as exact as the table they come from
+        },
+        "unembedding": {
+            "code": link(Linear),
+            "facts": [
+                ["numbers in", str(config.d_model)],
+                ["scores out", str(config.vocab_size)],
+                ["weights", f"{unembedding.weight.size:,}"],
+                ["biases", str(unembedding.bias.size)],
+            ],
+            "scale": largest(unembedding.weight),
+            "weight": rounded(unembedding.weight, 6),                          # (C, V): one column per token. 6 decimals, like the table above
+            "bias": rounded(unembedding.bias, 6),                              # (V,)
+        },
+        "logits": {
+            "code": link(GPT.forward),
+            "facts": [
+                ["tokens shown", str(len(start))],
+                ["scores per token", str(config.vocab_size)],
+                ["scores in all", f"{logits.size:,}"],
+            ],
+            "scale": largest(logits),
+            "tokens": start.tolist(),
+            "table": scores,                                                   # (T, V): one row of scores per token of the text
+        },
+        "softmax": {
+            "code": link(softmax),
+            "facts": [
+                ["scores in", str(config.vocab_size)],
+                ["probabilities out", str(config.vocab_size)],
+                ["numbers to learn", "0"],
+            ],
+            "checks": [[t, warmth, rounded(softmax(np.array(scores[t]), warmth), 6)]          # the page has a softmax of its own, for its slider:
+                       for t, warmth in [(1, 1), (1, 0.01), (5, 0.003), (23, 2)]],            # it must agree on these tokens and temperatures
+        },
+        "probabilities": {
+            "code": link(softmax),
+            "facts": [
+                ["tokens shown", str(len(start))],
+                ["probabilities per token", str(config.vocab_size)],
+                ["they add up to", "100%"],
+                [f"one in {config.vocab_size}", f"{1 / config.vocab_size:.2%}"],
+            ],
+        },
+        "loss": {
+            "code": link(CrossEntropyLoss),
+            "facts": [
+                ["loss on the example", f"{measure(train[:EXAMPLE + 1]):.4f}"],
+                ["loss on validation text", f"{held:.4f}"],
+                ["loss with no idea at all", f"{np.log(config.vocab_size):.4f}"],
+                ["numbers to learn", "0"],
+            ],
+            "targets": train[1:EXAMPLE + 1].tolist(),                          # the token that really came after each token of the example
+            "levels": [                                                        # what the number means: this model, then someone who knows only so much
+                [f"wGPT after {trained:,} steps of training" if trained else "wGPT before any training", round(held, 4)],
+                ["no idea: every token equally likely", round(float(np.log(config.vocab_size)), 4)],
+                ["knowing how common each token is", round(surprise(pairs.sum(axis=0)), 4)],
+                ["knowing what tends to follow each token", round(surprise(pairs), 4)],
+            ],
+            # the page works the loss out itself. On these texts it must agree: the tokens seen, the tokens that came, the loss
+            "checks": [[text[:-1].tolist(), text[1:].tolist(), round(measure(text), 6)]
+                       for text in (train[:EXAMPLE + 1], train[5000:5000 + EXAMPLE + 1], valid[3000:3000 + EXAMPLE + 1])],
+        },
+        "backprop": {
+            "code": link(GPT.backward),
+            "facts": [
+                ["numbers in the model", f"{size:,}"],
+                ["passes backwards", "1"],
+                ["runs of the model to find it by trying", f"{2 * size:,}"],   # each number nudged up once and down once
+                ["rows of the embedding table with any blame", f"{int(embedding.weight_grad.any(axis=1).sum())} of {config.vocab_size}"],
+            ],
+            "step": [round(float(before), 4), round(loss_after(1, 1), 4)],       # the loss on the example now, and after one step of size 1
+            # the page works the blame out itself. It must agree on all biases, on the weights of one token and on the row of another
+            "checks": [["bias", 0, rounded(unembedding.bias_grad, 6)],
+                       ["weights", int(targets[0, 1]), rounded(unembedding.weight_grad[:, targets[0, 1]], 6)],
+                       ["rows", int(ids[0, 1]), rounded(embedding.weight_grad[ids[0, 1]], 6)]],
+        },
+        "optimizer": {
+            "code": link(SGD),
+            "facts": [
+                ["numbers it moves in one step", f"{size:,}"],
+                ["its only setting", "the step size"],
+                ["numbers of its own to learn", "0"],
+            ],
+            "least": round(surprise(follows(train[:EXAMPLE + 1], config.vocab_size)), 4),      # the least this model can reach on the example: it sees one token
+            # the page takes real steps with a copy of the model. It must land where ours does: the step size, how many steps, the loss after them
+            "checks": [[rate, steps, round(loss_after(rate, steps), 6)] for rate, steps in [(1, 1), (20, 1), (50, 1), (1, 10)]],
+        },
+        "next": {
+            "code": link(GPT.generate),
+            "facts": [
+                ["tokens to choose from", str(config.vocab_size)],
+                ["drawn per round", "1"],
+            ],
+            # the page writes with a copy of the model. From the same random points it must write what ours writes, and stop at END too: the points, the tokens
+            "checks": [[np.random.default_rng(seed).random(40).tolist(),       # rng.choice takes one such point for each token it draws
+                        model.generate(start, 40, np.random.default_rng(seed))[EXAMPLE:].tolist()] for seed in (0, 1, 2)],
+        },
+    }
 
 
-page = {
-    "text": {
-        "code": REPO + "prepare.py",
-        "facts": [
-            ["stories", f"{report['kept']:,}"],
-            ["characters", f"{report['characters']:,}"],
-            ["distinct characters", str(len(alphabet))],
-            ["stories dropped while cleaning", str(report["dropped"])],
-        ],
-        "alphabet": alphabet,
-        "start": story,                                                    # the first story of the training text
-        "example": EXAMPLE,                                                # its first tokens are the example the page follows
-    },
-    "tokenizer": {
-        "code": link(Tokenizer),
-        "facts": [
-            ["vocabulary size", str(tokenizer.vocab_size)],
-            ["characters", str(tokenizer.vocab_size - 2)],
-            ["special tokens", "2"],
-        ],
-        "tokens": tokenizer.tokens,                                        # the index is the id
-        "checks": [[text, tokenizer.encode(text).tolist()] for text in checks],   # the page's tokenizer must agree
-    },
-    "ids": {
-        "code": link(Tokenizer.encode),
-        "facts": [
-            ["tokens in the training text", f"{len(train):,}"],
-            ["tokens in the validation text", f"{len(valid):,}"],
-            ["unknown tokens in validation", str(count(valid, tokenizer.tokens.index(UNKNOWN)))],
-        ],
-        "sample": [[tokenizer.tokens[i], int(i)] for i in train[:60]],
-    },
-    "embedding": {
-        "code": link(Embedding),
-        "facts": [
-            ["rows, one per token", str(config.vocab_size)],
-            ["numbers per token", str(config.d_model)],
-            ["numbers in the table", f"{embedding.weight.size:,}"],
-        ],
-        "scale": largest(embedding.weight),
-        "table": rounded(embedding.weight),                                # (V, C): one row per token
-    },
-    "vectors": {
-        "code": link(Embedding.forward),
-        "facts": [
-            ["tokens shown", str(len(start))],
-            ["numbers per token", str(config.d_model)],
-            ["numbers in all", f"{vectors.size:,}"],
-        ],
-        "sheets": 1,                                                       # of the "vectors" sheets in the drawing, only the first exists so far
-        "scale": largest(embedding.weight),                                # the same range as the table the vectors come from
-        "tokens": start.tolist(),
-        "table": rounded(vectors),                                         # (T, C): one row per token of the text
-    },
-    "unembedding": {
-        "code": link(Linear),
-        "facts": [
-            ["numbers in", str(config.d_model)],
-            ["scores out", str(config.vocab_size)],
-            ["weights", f"{unembedding.weight.size:,}"],
-            ["biases", str(unembedding.bias.size)],
-        ],
-        "scale": largest(unembedding.weight),
-        "weight": rounded(unembedding.weight),                             # (C, V): one column per token
-        "bias": rounded(unembedding.bias),                                 # (V,)
-    },
-    "logits": {
-        "code": link(GPT.forward),
-        "facts": [
-            ["tokens shown", str(len(start))],
-            ["scores per token", str(config.vocab_size)],
-            ["scores in all", f"{logits.size:,}"],
-        ],
-        "scale": largest(logits),
-        "tokens": start.tolist(),
-        "table": scores,                                                   # (T, V): one row of scores per token of the text
-    },
-    "softmax": {
-        "code": link(softmax),
-        "facts": [
-            ["scores in", str(config.vocab_size)],
-            ["probabilities out", str(config.vocab_size)],
-            ["numbers to learn", "0"],
-        ],
-        "checks": [[t, warmth, rounded(softmax(np.array(scores[t]), warmth), 6)]          # the page has a softmax of its own, for its slider:
-                   for t, warmth in [(1, 1), (1, 0.01), (5, 0.003), (23, 2)]],            # it must agree on these tokens and temperatures
-    },
-    "probabilities": {
-        "code": link(softmax),
-        "facts": [
-            ["tokens shown", str(len(start))],
-            ["probabilities per token", str(config.vocab_size)],
-            ["they add up to", "100%"],
-            [f"one in {config.vocab_size}", f"{1 / config.vocab_size:.2%}"],
-        ],
-    },
-    "loss": {
-        "code": link(CrossEntropyLoss),
-        "facts": [
-            ["loss on the example", f"{measure(train[:EXAMPLE + 1]):.4f}"],
-            ["loss on validation text", f"{held:.4f}"],
-            ["loss with no idea at all", f"{np.log(config.vocab_size):.4f}"],
-            ["numbers to learn", "0"],
-        ],
-        "targets": train[1:EXAMPLE + 1].tolist(),                          # the token that really came after each token of the example
-        "levels": [                                                        # what the number means: this model, then someone who knows only so much
-            ["wGPT before any training", round(held, 4)],
-            ["no idea: every token equally likely", round(float(np.log(config.vocab_size)), 4)],
-            ["knowing how common each token is", round(surprise(pairs.sum(axis=0)), 4)],
-            ["knowing what tends to follow each token", round(surprise(pairs), 4)],
-        ],
-        # the page works the loss out itself. On these texts it must agree: the tokens seen, the tokens that came, the loss
-        "checks": [[text[:-1].tolist(), text[1:].tolist(), round(measure(text), 6)]
-                   for text in (train[:EXAMPLE + 1], train[5000:5000 + EXAMPLE + 1], valid[3000:3000 + EXAMPLE + 1])],
-    },
-    "backprop": {
-        "code": link(GPT.backward),
-        "facts": [
-            ["numbers in the model", f"{size:,}"],
-            ["passes backwards", "1"],
-            ["runs of the model to find it by trying", f"{2 * size:,}"],   # each number nudged up once and down once
-            ["rows of the embedding table with any blame", f"{int(embedding.weight_grad.any(axis=1).sum())} of {config.vocab_size}"],
-        ],
-        "step": [round(float(before), 4), round(loss_after(1, 1), 4)],       # the loss on the example now, and after one step of size 1
-        # the page works the blame out itself. It must agree on all biases, on the weights of one token and on the row of another
-        "checks": [["bias", 0, rounded(unembedding.bias_grad, 6)],
-                   ["weights", int(targets[0, 1]), rounded(unembedding.weight_grad[:, targets[0, 1]], 6)],
-                   ["rows", int(ids[0, 1]), rounded(embedding.weight_grad[ids[0, 1]], 6)]],
-    },
-    "optimizer": {
-        "code": link(SGD),
-        "facts": [
-            ["numbers it moves in one step", f"{size:,}"],
-            ["its only setting", "the step size"],
-            ["numbers of its own to learn", "0"],
-        ],
-        "least": round(surprise(follows(train[:EXAMPLE + 1], config.vocab_size)), 4),      # the least this model can reach on the example: it sees one token
-        # the page takes real steps with a copy of the model. It must land where ours does: the step size, how many steps, the loss after them
-        "checks": [[rate, steps, round(loss_after(rate, steps), 6)] for rate, steps in [(1, 1), (20, 1), (50, 1), (1, 10)]],
-    },
-    "next": {
-        "code": link(GPT.generate),
-        "facts": [
-            ["tokens to choose from", str(config.vocab_size)],
-            ["drawn per round", "1"],
-        ],
-        # the page writes with a copy of the model. From the same random points it must write what ours writes, and stop at END too: the points, the tokens
-        "checks": [[np.random.default_rng(seed).random(40).tolist(),       # rng.choice takes one such point for each token it draws
-                    model.generate(start, 40, np.random.default_rng(seed))[EXAMPLE:].tolist()] for seed in (0, 1, 2)],
-    },
-}
-
-with open("docs/data.js", "w") as out:
-    out.write("// Written by export.py from the real data. Do not edit by hand.\n")
-    parts = [f" {json.dumps(name)}: {json.dumps(part)}" for name, part in page.items()]    # one part per line
-    out.write("const DATA = {\n" + ",\n".join(parts) + "\n};\n")
-print("wrote docs/data.js for:", ", ".join(page))
+for file, constant, moment in (("docs/data.js", "DATA", -1), ("docs/before.js", "BEFORE", 0)):     # the trained model, and the model as it started
+    page = page_at(moment)
+    with open(file, "w") as out:
+        out.write("// Written by export.py from the real data. Do not edit by hand.\n")
+        parts = [f" {json.dumps(name)}: {json.dumps(part)}" for name, part in page.items()]    # one part per line
+        out.write(f"const {constant} = {{\n" + ",\n".join(parts) + "\n};\n")
+    print(f"wrote {file} for:", ", ".join(name for name in page if name != "trained"))

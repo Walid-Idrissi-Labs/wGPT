@@ -1,5 +1,21 @@
 // What a built part shows in the panel besides its facts. VIEWS[id](data, box) fills box.
 
+// ---- the model on show ----
+
+// data.js brings the model after its training, before.js the same model before any. DATA always holds the one on show, so all that reads it
+// follows. With ?before in its address the page opens on the untrained one.
+const MODELS = typeof DATA === "undefined" || typeof BEFORE === "undefined" ? [] : [BEFORE, { ...DATA }];
+if (MODELS.length && new URLSearchParams(location.search).has("before")) Object.assign(DATA, BEFORE);
+const stepsBehind = ({ trained }) => trained.toLocaleString("en-US") + " steps";
+const nameOf = (model) => (model.trained ? "after " + stepsBehind(model) : "before any training");
+// what the overview says about the model on show, and how to get to the other one
+const whichModel = () => (!MODELS.length ? "" : DATA.trained
+  ? " What you see is the model after " + stepsBehind(DATA) + " of training. Switch to \"" + nameOf(MODELS[0]) + "\" to see, in every part, the random numbers it started from."
+  : " What you see is the model before any training, so its numbers mean nothing yet. Switch to \"" + nameOf(MODELS[1]) + "\" to see, in every part, what training made of them.");
+// where the numbers of the embedding table come from, for the two views that show them
+const comeFrom = () => (DATA.trained ? "These numbers were random at first. Training has changed them in " + stepsBehind(DATA) + "."
+  : "These numbers are random: this model has had no training.");
+
 const caption = (text) => {
   const p = document.createElement("p");
   p.className = "caption";
@@ -343,8 +359,11 @@ const barChart = (count, lo, hi, format, marked) => {
   };
   const label = (i, text) => {
     if (i === undefined) return tag.setAttribute("visibility", "hidden");
-    tag.setAttribute("x", GUTTER + i * PX + PX / 2);
-    tag.setAttribute("y", y(shown[i] >= 0 ? shown[i] : Math.max(0, ...shown)) - 4);      // over a bar that points down, it clears its neighbours too
+    // Over a bar that points down, it clears the others too. But where those stand tall it would seem to name one of them: then it goes beside the end of its own
+    const top = shown[i] >= 0 ? shown[i] : Math.max(0, ...shown), beside = shown[i] < 0 && y(0) - y(top) > 8;
+    tag.classList.toggle("is-beside", beside);
+    tag.setAttribute("x", GUTTER + i * PX + (beside ? PX + 2 : PX / 2));
+    tag.setAttribute("y", beside ? y(shown[i]) - 1 : y(top) - 4);
     tag.textContent = text;
     tag.setAttribute("visibility", "visible");
   };
@@ -372,13 +391,13 @@ const pointAt = (picture, readout, read, pick) => {
 
 // the bar chart for probabilities. Its top is a round number just above the highest bar, so tiny ones can be seen too
 const chanceChart = (count, marked) => barChart(count, 0, 1, (v) => Math.round(v * 100) + "%", marked);
-const roundTop = (highest) => [0.02, 0.05, 0.1, 0.2, 0.5].find((top) => highest <= top) ?? 1;
+const roundTop = (highest) => [0.01, 0.02, 0.05, 0.1, 0.2, 0.5].find((top) => highest <= top) ?? 1;
 
 // The probabilities side by side from 0 to 1, each as wide as its share, and a pointer where the random point fell.
 const ruler = (count) => {
   const W = 566, TOP = 30, TALL = 26;
   const svg = svgNode("svg", { class: "ruler", viewBox: "0 0 " + W + " 74", role: "img" });
-  const pieces = Array.from({ length: count }, (_, i) => svgNode("rect", { class: i % 2 ? "piece is-odd" : "piece", y: TOP, height: TALL }));
+  const pieces = Array.from({ length: count }, () => svgNode("rect", { class: "piece", y: TOP, height: TALL }));
   const pointer = svgNode("g", { class: "pointer" }), drop = svgNode("g"), sign = svgNode("text", { y: 9 });
   drop.append(svgNode("path", { d: "M-5 18h10l-5 9z" }), sign);
   pointer.append(svgNode("path", { class: "needle", d: "M0 27V" + (TOP + TALL + 4) }), drop);
@@ -391,10 +410,12 @@ const ruler = (count) => {
   let shown = [];
   const draw = ({ chances, point, token }) => {
     shown = chances;
-    let x = 0;
+    let x = 0, odd = true;
     pieces.forEach((piece, i) => {
+      if (chances[i] * W > 0.5) odd = !odd;        // a piece too thin to be seen does not count, or the two beside it would look like one
       piece.setAttribute("x", x * W);
       piece.setAttribute("width", chances[i] * W);
+      piece.classList.toggle("is-odd", odd);
       piece.classList.toggle("is-picked", i === token);
       x += chances[i];
     });
@@ -466,8 +487,9 @@ const answer = (t = chosen) => {
 
 // ---- backprop: the blame on every number, worked back from the loss ----
 
-// The model as it was exported: its three tables of numbers to learn.
-const MODEL = typeof DATA === "undefined" ? null : { table: DATA.embedding.table, weight: DATA.unembedding.weight, bias: DATA.unembedding.bias };
+// The model on show: its three tables of numbers to learn.
+const MODEL = typeof DATA === "undefined" ? null
+  : { get table() { return DATA.embedding.table; }, get weight() { return DATA.unembedding.weight; }, get bias() { return DATA.unembedding.bias; } };
 
 // The same steps as the forward and backward methods in Python, for the whole example at once, on a model given as its three tables.
 // Plain loops: the optimizer runs this at every step it takes.
@@ -494,7 +516,7 @@ const blameOf = ({ table, weight, bias }) => {
   }
   return found;
 };
-// the blame on the model as it was exported, with the strongest blame on a table as `scale`. Kept: that model never changes on the page
+// the blame on the model on show, with the strongest blame on a table as `scale`. Kept until the other model comes, see putOnShow
 let worked = null;
 const blame = () => worked ??= ((found) => ({ ...found, scale: Math.max(...[found.weights, found.rows].flat(2).map(Math.abs)) }))(blameOf(MODEL));
 
@@ -517,7 +539,7 @@ const practiceStep = () => {
   practice.taken++;
   practice.path.push(practice.now.loss);
 };
-// The loss on the example after some steps of one size, from the model as it was exported. Kept: the answer is always the same
+// The loss on the example after some steps of one size, from the model on show. Kept too: for one model the answer is always the same
 const lossesAfter = new Map();
 const lossAfter = (size, steps) => {
   const key = size + " " + steps;
@@ -528,6 +550,15 @@ const lossAfter = (size, steps) => {
     lossesAfter.set(key, found.loss);
   }
   return lossesAfter.get(key);
+};
+
+// Puts one of the two models on show. Whatever was worked out from the numbers of the other one, and kept, must go here.
+// What the visitor chose stays: the token, the temperature, the step size.
+const putOnShow = (model) => {
+  Object.assign(DATA, model);
+  worked = practice = null;
+  lossesAfter.clear();
+  startOver(DATA.next.checks[0][0][0]);
 };
 
 // A line through some points in a box: up from 0 to top, and across as far as the points say. Dashed lines mark some heights.
@@ -564,12 +595,14 @@ const lineChart = (top, marks) => {
       tick.textContent = text;
       return tick;
     }));
-    const [cx, cy] = at(far, high).split(" ").map(Number);
+    const [cx, cy] = at(far, high).split(" ").map(Number), over = Math.max(cy - 10, 10);
+    const crossed = marks.some((v) => Math.abs(y(v) - over + 3) < 8);   // over the ring the words would lie on a dashed line, as if they were its value
+    const left = far > (crossed ? 0.85 : 0.6);                          // the words stand on the side where there is room. Under the ring they stay right for longer: the line is on the left there
     ring.setAttribute("cx", cx);
     ring.setAttribute("cy", cy);
-    tag.setAttribute("x", cx + (far > 0.6 ? -12 : 12));        // the words stand on the side where there is room
-    tag.setAttribute("y", Math.max(cy - 10, 10));
-    tag.style.textAnchor = far > 0.6 ? "end" : "start";
+    tag.setAttribute("x", cx + (left ? -12 : 12));
+    tag.setAttribute("y", crossed ? cy + 18 : over);
+    tag.style.textAnchor = left ? "end" : "start";
     tag.textContent = words;
   };
   return { svg, draw };
@@ -608,8 +641,9 @@ const surpriseCurve = (count, noIdea) => {
     dots.forEach((dot, i) => put(dot, chances[i]));
     put(ring, chances[picked]);
     const far = chances[picked] > 0.6;             // the words stand on the side where there is room
+    const level = y(-Math.log(chances[picked])), over = Math.max(level - 10, 10);
     tag.setAttribute("x", x(chances[picked]) + (far ? -12 : 12));
-    tag.setAttribute("y", Math.max(y(-Math.log(chances[picked])) - 10, 10));
+    tag.setAttribute("y", Math.abs(y(noIdea) - over + 3) < 8 ? level + 4 : over);     // not on the dashed line
     tag.style.textAnchor = far ? "end" : "start";
     tag.textContent = percent(chances[picked]) + " gives " + (-Math.log(chances[picked])).toFixed(2);
   };
@@ -707,6 +741,7 @@ const flow = (part, box) => {
 };
 
 // What the scores and the probabilities have in common: for each token of the example one number per token that could follow.
+// top(values) says how high the chart reaches for the picked token.
 const barsPerToken = (table, box, { chart, top, one, many, write, about, notes }) => {
   const ids = DATA.logits.tokens, T = ids.length;
   const row = tokenRow(ids, (t) => { choose(t); update(); });
@@ -723,7 +758,7 @@ const barsPerToken = (table, box, { chart, top, one, many, write, about, notes }
     const order = values.map((_, j) => j).sort((a, b) => values[b] - values[a]).slice(0, 5);
     const best = order[0];
     row.mark(chosen);
-    chart.draw(values, top);
+    chart.draw(values, top(values));
     chart.label(best, glyph(best));
     chart.svg.setAttribute("aria-label", "The " + many + " after " + name + ", one bar per token that could follow. The highest is " + tokenName(best) + ".");
     five.replaceChildren(...order.map((j) => {
@@ -884,7 +919,7 @@ const VIEWS = {
       caption("The table: " + rows + " rows, one per token. " + cols + " numbers in each."),
       note("The marks on the left are the " + used.length + " rows the example uses."),
       big.svg, scaleLegend(data.scale), readout.node,
-      note("These numbers are random for now. Training will change them."),
+      note(comeFrom() + (DATA.trained ? " The grey rows belong to tokens the stories hardly ever use, so training has barely touched them." : "")),
       caption("Its row, pulled out"), strip.svg, line, numbers.node);
     pick(ids[chosen], chosen);
   },
@@ -922,7 +957,7 @@ const VIEWS = {
     box.append(caption("The start of the training text: " + T + " tokens, one vector each."), row.node,
       scaleLegend(data.scale), readout.node,
       note("Each column is one token's row from the embedding table, with its " + C + " numbers running down."),
-      note("These numbers are random for now. Training will change them."), line, numbers.node);
+      note(comeFrom()), line, numbers.node);
     pick(chosen);
   },
 
@@ -981,7 +1016,7 @@ const VIEWS = {
     scoreStrip.svg.setAttribute("aria-label", "All " + V + " scores for the picked input, one per token, as colours.");
     const pickScore = scoreStrip.frame("picked");
 
-    const biasStrip = heatGrid(1, V, 6, 14, 0, colour, (r, c) => bias[c]);
+    const biasStrip = heatGrid(1, V, 6, 14, 0, colourScale(Math.max(...bias.map(Math.abs)) || 1), (r, c) => bias[c]);
     biasStrip.svg.classList.add("strip");
     biasStrip.svg.setAttribute("aria-label", "The " + V + " biases, one per token, as colours.");
     const pickBias = biasStrip.frame("picked");
@@ -1031,9 +1066,10 @@ const VIEWS = {
       caption("All " + V + " scores for this input, each under its column."), scoreStrip.svg,
       caption("The biases: one number per token."), biasStrip.svg,
       scaleLegend(data.scale), readout.node,
-      note("The legend is for the weights and the biases. The products and the scores are numbers of another size, so each is coloured on its own scale."),
-      note("These weights are random for now" + (bias.every((b) => b === 0) ? " and every bias is zero" : "") +
-        ". Training will change them."),
+      note("The legend is for the weights. The products, the scores and the biases are numbers of another size, so each is coloured on its own scale."),
+      note(DATA.trained ? "The weights were random at first, and every bias was zero. Training has changed them all in " + stepsBehind(DATA) +
+        ". Tokens that are common in the stories got a high bias, rare ones a low one: a head start, whatever token goes in."
+        : "The weights are random and every bias is zero: this model has had no training."),
       numbers.node);
     update();
   },
@@ -1041,11 +1077,12 @@ const VIEWS = {
   logits(data, box) {
     const V = data.table[0].length;
     barsPerToken(data.table, box, {
-      chart: barChart(V, -data.scale, data.scale, (v) => signed(v, 3)), top: data.scale,
+      chart: barChart(V, -data.scale, data.scale, (v) => signed(v, data.scale < 1 ? 3 : 1)), top: () => data.scale,
       one: "score", many: "scores", write: (v) => signed(v, 4),
       about: "The " + V + " scores that come out, one per token that could follow.",
       notes: ["Each bar is one token that could come next, in the order of the ids. A higher score means the model finds it more likely.",
-        "These scores come from random weights for now. Training will change them."],
+        DATA.trained ? "Training has pulled these scores apart in " + stepsBehind(DATA) + ". A token that often comes next in the stories now has a high one, and a token below 0 has next to no chance."
+          : "This model has had no training. Its scores come from random weights, so they are all close to 0 and mean nothing yet."],
     });
   },
 
@@ -1111,7 +1148,8 @@ const VIEWS = {
       caption("The " + V + " scores go in"), strip.svg, caption("and " + V + " probabilities come out"), chart.svg, readout.node, line,
       caption("Step by step, for the five highest scores"), steps,
       note("A lower temperature stretches the differences between the scores, so the highest takes more and more. The order never changes."),
-      note("The scores come from random weights for now, so at temperature 1 every token gets about the same. Training will change that."),
+      note(DATA.trained ? "Training has pulled the scores apart in " + stepsBehind(DATA) + ", so even at temperature 1 some tokens get far more than others."
+        : "This model has had no training: its scores are almost equal, so at temperature 1 every token gets about the same."),
       verdict("softmax", data.checks, ([t, warmth, want]) => softmax(scores[t], warmth).chances.every((p, j) => Math.abs(p - want[j]) < 1e-6)));
     update();
   },
@@ -1120,12 +1158,13 @@ const VIEWS = {
     const table = probabilities(), V = table[0].length;
     if (temperature !== 1) box.append(heading("At temperature " + temperature + ", set in ", partLink("softmax")));
     barsPerToken(table, box, {
-      chart: chanceChart(V, 1 / V), top: roundTop(Math.max(...table.flat())),
+      chart: chanceChart(V, 1 / V), top: (values) => roundTop(Math.max(...values)),
       one: "probability", many: "probabilities", write: percent,
       about: "The " + V + " probabilities, one per token that could follow. Together they make 100%.",
       notes: ["The dashed line is one in " + V + ", what every token would get if the model had no idea.",
         "The five bars of glass above are these five, the likeliest in front. The fullest one is the highest of them, not 100%.",
-        "This all comes from random weights for now" + (temperature === 1 ? ", so everything is about equally likely" : "") + ". Training will change that."],
+        DATA.trained ? "After " + stepsBehind(DATA) + " of training, the high bars are the tokens that often come next in the stories."
+          : "This model has had no training, so " + (temperature === 1 ? "to it every token is about equally likely." : "what it finds likely is pure chance.")],
     });
   },
 
@@ -1197,7 +1236,8 @@ const VIEWS = {
         V + " for every token, a surprise of " + noIdea.toFixed(2) + "."),
       heading("The loss is the average of the " + T + " surprises: ", total),
       caption("What that number means"), levels,
-      note("Training has one aim: to bring this number down. Our model sees only the last token for now, so over the whole text it cannot get below " + data.levels.at(-1)[1].toFixed(3) + "."),
+      note("Training has one aim: to bring this number down. Our model sees only the last token for now, so over the whole text it cannot get below " + data.levels.at(-1)[1].toFixed(3) + "." +
+        (DATA.trained ? " After " + stepsBehind(DATA) + " it is at " + data.levels[0][1].toFixed(3) + ": almost as low as it can go." : "")),
       ...(temperature === 1 ? [] : [note("The loss is always measured at temperature 1, so nothing here follows the slider in softmax.")]),
       note("In the drawing, the outlined bar is the token that really came. The block of the loss holds a strand for each of the " + T + " surprises, and their average."),
       verdict("loss", data.checks, ([seen, came, want]) =>
@@ -1214,7 +1254,7 @@ const VIEWS = {
     const row = tokenRow(ids, (t) => { choose(t); update(); });
     const line = note("");
     const all = scores.flat();
-    const chart = barChart(V, lowest(all), Math.max(0.01, ...all), small), said = cellReadout("Point at a bar to read its blame.", 5);
+    const chart = barChart(V, lowest(all), roundTop(Math.max(...all)), small), said = cellReadout("Point at a bar to read its blame.", 5);
     pointAt(chart, said, (j) => said.show(scores[chosen][j], " is the blame on the score of " + tokenName(j)));
 
     // the biases and, column for column under them, the weights
@@ -1239,13 +1279,13 @@ const VIEWS = {
       : told.show("0", ": " + tokenName(r) + " is not in the example, so its row gets no blame"));
 
     const update = () => {
-      const blamed = scores[chosen], token = DATA.loss.targets[chosen], other = -blamed[token] / (V - 1);
+      const blamed = scores[chosen], token = DATA.loss.targets[chosen];
       row.mark(chosen);
       chart.draw(blamed);
       chart.label(token, glyph(token));
-      chart.svg.setAttribute("aria-label", "The blame on the " + V + " scores after " + tokenName(ids[chosen]) + ": " + write(blamed[token]) + " for " + tokenName(token) + ", the token that really came, and a little above zero for all others.");
+      chart.svg.setAttribute("aria-label", "The blame on the " + V + " scores after " + tokenName(ids[chosen]) + ": " + write(blamed[token]) + " for " + tokenName(token) + ", the token that really came, and above zero for all others.");
       line.textContent = "After " + tokenName(ids[chosen]) + " (token " + (chosen + 1) + " of " + T + ") really came " + tokenName(token) + ". Its score gets " + write(blamed[token]) +
-        ", and each of the other " + (V - 1) + " gets about " + write(other) + ". Together they make 0.";
+        ". The other " + (V - 1) + " share " + write(-blamed[token]) + ", the likelier ones more. Together they make 0.";
       said.clear();
     };
 
@@ -1258,7 +1298,7 @@ const VIEWS = {
       caption("The embedding: the blame on its table, one row per token"), table.svg, scaleLegend(scale, 4, blameColour), told.node,
       note("The marks on the left are the " + used.length + " different tokens of the example. The other " + (V - used.length) + " rows had no part in the loss, so they get no blame. The legend is for both tables."),
       note("In the drawing, the blocks of the unembedding and the embedding show this blame instead of their weights. A strand stands for a small patch of the table, and shows the strongest blame in it."),
-      note("Nothing has moved yet. One step against all this blame would take the loss on the example from " + before.toFixed(4) + " to " + after.toFixed(4) + ". Taking such steps is the work of the optimizer."),
+      note("Backprop itself moves nothing. One step against all this blame would take the loss on the example from " + before.toFixed(4) + " to " + after.toFixed(4) + ". Taking such steps is the work of the optimizer."),
       verdict("backprop", data.checks, ([what, place, want]) => {
         const mine = { bias: () => bias, weights: () => weights.map((r) => r[place]), rows: () => rows[place] }[what]();
         return mine.length === want.length && mine.every((v, i) => Math.abs(v - want[i]) < 2e-5);
@@ -1268,7 +1308,7 @@ const VIEWS = {
 
   optimizer(data, box) {
     const ids = DATA.logits.tokens, targets = DATA.loss.targets, T = ids.length, V = DATA.tokenizer.tokens.length, MANY = 100, TAKE_MANY = "Take " + MANY + " steps";
-    const start = blame().loss, often = blame().bias.indexOf(Math.min(...blame().bias));       // the token that came most often: its bias is blamed most
+    const start = blame().loss, often = blame().bias.indexOf(Math.min(...blame().bias));       // the token whose bias is blamed most: it came more often than the model expected
     if (!practice) startPractice();
     const blown = () => !(practice.now.loss < BLOWN);
 
@@ -1277,7 +1317,7 @@ const VIEWS = {
     const { slider, ends } = powerSlider("Step size", -1, 2, stepSize, ["small steps", "big steps"], (value) => { stepSize = value; sized(); }, () => relight("optimizer"));
     const across = (size) => (Math.log10(size) + 1) / 3;                   // the sizes run from 0.1 to 100, in powers of ten
     const sizes = Array.from({ length: 25 }, (_, i) => 10 ** (i / 8 - 1));
-    const curve = lineChart(8, [start]);
+    const curve = lineChart(Math.ceil(1.75 * start), [start]);
     const sized = () => {
       const after = lossAfter(stepSize, 1), now = practice.model.bias[often], blamed = practice.now.bias[often];
       const losses = sizes.map((size) => lossAfter(size, 1)), best = sizes[losses.indexOf(Math.min(...losses))];
@@ -1293,7 +1333,7 @@ const VIEWS = {
     };
 
     // the copy at work: its loss step by step, and what it expects after the picked token
-    const path = lineChart(5, [start, data.least]), status = note(""), expects = note("");
+    const path = lineChart(Math.ceil(1.1 * start), [start, data.least]), status = note(""), expects = note("");
     const row = tokenRow(ids, (t) => { choose(t); show(); });
     const chart = chanceChart(V, 1 / V), readout = cellReadout("Point at a bar to read its probability.");
     pointAt(chart, readout, (j) => readout.show(percent(practice.now.chances[chosen][j]), " is what the copy gives " + tokenName(j) + " after " + tokenName(ids[chosen])));
@@ -1351,9 +1391,10 @@ const VIEWS = {
       caption("The first step, by its size"), curve.svg, first, one,
       caption("Real steps, on a copy of the model"), buttons, path.svg, status,
       caption("Pick a token: what the copy expects after it now. The light bar is the token that really came."), row.node, chart.svg, readout.node, expects,
-      note("The dashed lines are the loss before any step, and " + data.least.toFixed(2) + ", the least this model can reach on these " + T + " tokens."),
-      note("This is learning " + T + " tokens by heart, which is not learning English. For that, every step must see fresh text: that is the training loop, the next thing to build."),
-      note("The other parts of the page still show the model as it was. In the drawing, the blocks of the unembedding and the embedding show the copy while the optimizer is chosen, and its own block shows the step size."),
+      note("The dashed lines are the loss before the first of these steps, and " + data.least.toFixed(2) + ", the least this model can reach on these " + T + " tokens."),
+      note("This is learning " + T + " tokens by heart, which is not learning English. For that, every step must see fresh text" +
+        (DATA.trained ? ": each of the " + stepsBehind(DATA) + " behind this model saw other pieces of the stories." : ".")),
+      note("The other parts of the page show the model itself, not this copy. In the drawing, the blocks of the unembedding and the embedding show the copy while the optimizer is chosen, and its own block shows the step size."),
       verdict("optimizer", data.checks, ([size, steps, want]) => Math.abs(lossAfter(size, steps) - want) < 5e-4));
     show();
   },
@@ -1429,7 +1470,9 @@ const VIEWS = {
       note("In the drawing, " + BARS + " bars stand for this ruler: the likeliest tokens and the drawn one, in the same order. The arm fetches the drawn one, even when another bar is fuller."),
       heading("Temperature: " + temperature + ", set in ", partLink("softmax")),
       note("The wider a piece, the more often the point falls on it. A lower temperature makes the widest piece wider still. Always taking that piece would send this model round in circles: it only sees the last token, so the same token would always be followed by the same one."),
-      note("Drawing END stops the writing: END closes every story in the training text. The weights are random for now, so this model writes noise and stops by chance. After training, this same loop will write stories."),
+      note("Drawing END stops the writing: END closes every story in the training text. " + (DATA.trained ? "After " + stepsBehind(DATA) + " of training, the model draws it almost only where a sentence ends."
+        : "This model has had no training, so it writes noise and stops by chance.")),
+      ...(DATA.trained ? [note("From one letter to the next, what it writes looks like English. But only a few short words come out, by luck: the model sees only the last token, so it does not know how the word began.")] : []),
       verdict("model", data.checks, ([points, want]) => {
         const ids = exampleIds();
         for (const point of points) {

@@ -54,7 +54,7 @@ const PARTS = [
 
   { id: "probabilities", name: "probabilities", kind: "data",
     line: "how likely each token is to come next",
-    about: "One bar per token the model knows. Before any training the bars are all about the same height: the model has no idea yet." },
+    about: "One bar per token the model knows. Before any training the bars are all about the same height. Training raises those of the tokens that really tend to come next." },
 
   { id: "next", name: "next token", kind: "data", takes: "probabilities",
     line: "one token is drawn, then it all runs again",

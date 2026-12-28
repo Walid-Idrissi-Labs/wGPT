@@ -90,6 +90,78 @@ main { padding: 0 0 72px; }
 .repo:hover,
 .repo:focus-visible { color: var(--ink); }
 
+/* ---- the switch: the two models on a strand, and a light at the one on show ---- */
+
+/* It lies over the top end of the wheel, where the names have faded out: so the chosen name stays level with the line under the drawing */
+#switch {
+  position: absolute;
+  z-index: 1;
+  top: 80px;
+  left: 28px;
+  display: grid;
+  background: var(--page);            /* hides what is left of those names */
+}
+
+#switch:empty { display: none; }      /* without the numbers of both models there is nothing to switch */
+
+#switch button {
+  position: relative;
+  padding: 4px 0 4px 22px;            /* so that its words start where the names on the wheel do */
+  border: 0;
+  background: none;
+  color: var(--ink-3);
+  font-size: 14px;
+  line-height: 20px;
+  text-align: left;
+}
+
+#switch button:hover { color: var(--ink-2); }
+#switch button[aria-pressed="true"] { color: var(--ink); }
+
+/* a ring for each model */
+#switch button::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 9px;
+  width: 8px;
+  height: 8px;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+}
+
+/* the strand between them: training leads from the first to the second, and lights it */
+#switch::before {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 20px;
+  width: 2px;
+  height: 16px;
+  background: linear-gradient(var(--accent), var(--accent)) top / 100% 0 no-repeat var(--edge);
+}
+
+/* the light, which runs along it */
+#switch::after {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 11px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent-hi);
+  box-shadow: 0 0 8px 1px var(--glow);
+  pointer-events: none;
+}
+
+#switch:has(:last-child[aria-pressed="true"])::before { background-size: 100% 100%; }
+#switch:has(:last-child[aria-pressed="true"])::after { transform: translateY(28px); }
+
+/* like the wheel, it gets no frame: with the keyboard on a name, its ring glows */
+#switch button:focus-visible { outline: none; color: var(--ink); }
+#switch button:focus-visible::before { box-shadow: 0 0 0 4px rgba(143, 124, 255, 0.35); }
+
 /* ---- the wheel of names ---- */
 
 #wheel {
@@ -606,6 +678,8 @@ select {
   text-anchor: middle;
 }
 
+.bars .is-beside { text-anchor: start; }
+
 .column-mark {
   position: relative;
   height: 18px;
@@ -949,6 +1023,9 @@ input[type="range"]:focus-visible::-moz-range-thumb { background: var(--accent-h
 
 /* ---- movement: colours and bars glide to their new values ---- */
 
+#switch::before { transition: background-size 0.35s cubic-bezier(0.2, 0.7, 0.2, 1); }
+#switch::after { transition: transform 0.35s cubic-bezier(0.2, 0.7, 0.2, 1); }
+#switch button { transition: color 0.2s; }
 .heat rect { transition: fill 0.25s; }
 .heat .picked { transition: x 0.22s, y 0.22s, width 0.22s, height 0.22s, fill 0s; }
 .heat .hover-cell { transition: none; }
@@ -976,6 +1053,41 @@ input[type="range"]:focus-visible::-moz-range-thumb { background: var(--accent-h
 
   .brand { padding: 14px 20px; }
   .side-foot { flex-direction: row; align-items: center; padding: 14px 20px; }
+
+  /* one pill that floats over the page, so that both models are at hand however far down one has read. What it covers sinks into the page */
+  #switch {
+    position: fixed;
+    top: auto;
+    bottom: 14px;
+    left: 50%;
+    width: max-content;
+    transform: translateX(-50%);
+    grid-template-columns: 1fr 1fr;
+    padding: 3px;
+    border: 1px solid var(--edge);
+    border-radius: 999px;
+    background: var(--card);
+    box-shadow: 0 0 16px 12px var(--page);
+  }
+
+  #switch button { padding: 8px 14px; border-radius: 999px; text-align: center; white-space: nowrap; }
+  #switch button:focus-visible { box-shadow: inset 0 0 0 1px var(--accent-hi); }
+  #switch::before,
+  #switch button::before { display: none; }
+
+  /* the light is as large as a name here, and lies under it */
+  #switch::after {
+    z-index: -1;
+    left: 3px;
+    top: 3px;
+    width: calc(50% - 3px);
+    height: calc(100% - 6px);
+    border-radius: 999px;
+    background: rgba(143, 124, 255, 0.24);
+    box-shadow: none;
+  }
+
+  #switch:has(:last-child[aria-pressed="true"])::after { transform: translateX(100%); }
 
   #wheel {
     order: 3;
@@ -1013,7 +1125,7 @@ input[type="range"]:focus-visible::-moz-range-thumb { background: var(--accent-h
 
   #wheel:focus-visible [aria-selected="true"] { box-shadow: inset 0 0 0 1px var(--accent-hi); }   /* the keyboard is on the row */
 
-  main { padding: 0 0 56px; }
+  main { padding: 0 0 88px; }          /* the last line can be read above the switch */
 
   /* the drawing keeps its size and scrolls sideways along the pipeline */
   .stage { height: auto; min-height: 0; overflow-x: auto; }

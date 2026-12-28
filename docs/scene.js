@@ -151,12 +151,13 @@ function fill(slice, id, box, nth) {
     return { marked: !!held.marked, move, place, blobs: [pictures.strands, pictures.ends].map((canvas) => new Promise((done) => canvas.toBlob(done))) };
   };
   // A block with numbers to learn can show them, or the blame on them. These pictures are the big ones, too much work for a small
-  // machine while something moves. So both are drawn once and kept: the second in advance, see lightUp().
+  // machine while something moves. So both are drawn once for each model and kept: the second in advance, see lightUp().
   // The optimizer's copy of the numbers changes with every step, so that picture is drawn each time it is asked for.
-  const learned = branches.some((branch) => branch.id === id), kept = {};
-  const lamp = { id, strands, ends, move: null, light() {
-    const shown = showing(), { marked, move, place, blobs } = learned && shown !== "copy" ? kept[shown] ??= make(shown) : make(shown);
+  const learned = branches.some((branch) => branch.id === id), drawn = {}, keptNow = () => drawn[DATA.trained] ??= {};
+  const lamp = { id, strands, ends, move: null, lit: null, light() {       // lit: the model its light is for, by its steps of training
+    const shown = showing(), { marked, move, place, blobs } = learned && shown !== "copy" ? keptNow()[shown] ??= make(shown) : make(shown);
     lamp.move = move;
+    lamp.lit = DATA.trained;
     // marked: what the chosen part works on. For backprop and the optimizer, that is every block with numbers to learn
     for (const node of [strands, ends, rim]) node.classList.toggle("is-marked", marked || (learned && !!active?.learns));
     [strands, ends].forEach(async (image, i) => {
@@ -167,8 +168,8 @@ function fill(slice, id, box, nth) {
       image.setAttribute("href", URL.createObjectURL(blob));
     });
   }, prepare() {                               // draws one that is still missing, and says whether there was any
-    const missing = learned ? ["own", "blame"].filter((shown) => !kept[shown]) : [];
-    if (missing.length) kept[missing[0]] = make(missing[0]);
+    const missing = learned ? ["own", "blame"].filter((shown) => !keptNow()[shown]) : [];
+    if (missing.length) keptNow()[missing[0]] = make(missing[0]);
     return missing.length > 0;
   } };
   lamps.push(lamp);
@@ -176,13 +177,16 @@ function fill(slice, id, box, nth) {
 const light = (id) => lamps.forEach((lamp) => { if (lamp.id === id) lamp.light(); });
 // What the blocks with numbers to learn show: the blame on them for backprop, the optimizer's copy once it has taken a step, or else their own numbers.
 const showing = () => (active?.id === "backprop" ? "blame" : active?.id === "optimizer" && practice?.taken ? "copy" : "own");
-// The light goes on in one part after another, once the page is up: all at once would keep a small machine busy for too long.
+// The light goes on in one part after another, once the page is up or the other model is on show: all at once would keep a small machine busy
+// for too long.
+let lighting = 0;                              // the timer of the next one
 function lightUp() {
-  const waiting = lamps.filter((lamp) => !lamp.move);
+  clearTimeout(lighting);
+  const waiting = lamps.filter((lamp) => lamp.lit !== DATA.trained);
   const next = waiting.find((lamp) => inView.includes(lamp.id)) ?? waiting[0];   // the chosen part goes first, with what it reads and writes
   if (next) light(next.id);
   else if (!lamps.some((lamp) => lamp.prepare())) return;                  // last, what some blocks will show later
-  setTimeout(lightUp, 30);
+  lighting = setTimeout(lightUp, 30);
 }
 // Draws the light of some parts again, because what they hold has changed. Those in view get to see the new light come in.
 function relight(...ids) {
@@ -455,14 +459,35 @@ function arrive(panel, view) {
     { duration: 380, delay: Math.min(i, 12) * 40, easing: "cubic-bezier(0.2, 0.7, 0.2, 1)", fill: "backwards" }));
 }
 
-function select(id) {
+// When the other model comes, a view is built anew in the same place. What the visitor typed, picked in a list, unfolded or scrolled sideways
+// in it stays, and its bars glide to their new values, as they do when another token is picked.
+// To be called before the view is built anew. What it gives back is to be called after.
+function carryOver(view) {
+  const left = () => Object.entries({ textarea: "value", select: "value", details: "open", ".columns": "scrollLeft" })
+    .flatMap(([what, how]) => [...view.querySelectorAll(what)].map((node) => [node, how]));
+  const bars = () => [...view.querySelectorAll(".bar, .meter, .piece")];
+  const were = left().map(([node, how]) => node[how]);
+  const stood = bars().map((node) => { const { x, y, width, height, fill } = getComputedStyle(node); return { x, y, width, height, fill }; });
+  return () => {
+    left().forEach(([node, how], i) => {
+      if (node[how] === were[i]) return;
+      node[how] = were[i];
+      for (const event of ["input", "change"]) node.dispatchEvent(new Event(event));       // the view follows its controls
+    });
+    if (!still) bars().forEach((node, i) => node.animate([stood[i], {}], { duration: 350, easing: "cubic-bezier(0.2, 0.7, 0.2, 1)" }));
+  };
+}
+
+// turned: the other model was just put on show, see turnTo(). The part stays the same then, and so does the visitor's place on the page.
+function select(id, turned = false) {
   const before = active;
   active = find(id) || null;
+  const moved = active !== before, fresh = moved || turned;
   inView = active ? [active.id, active.takes, active.gives] : [];
-  if (active !== before) {                     // light sets out through the part that was just chosen
-    running = [active?.id];
+  if (fresh) {                                 // light sets out through the part that was just chosen, or with another model through all of them
+    running = turned ? lamps.map((lamp) => lamp.id) : [active?.id];
     beam = 0;
-    if (before?.id === "next") {               // the arm may still have been busy
+    if (before?.id === "next" || turned) {     // the arm may still have been busy
       fetching = 1;
       fetched = last;
       light("next");
@@ -478,12 +503,13 @@ function select(id) {
   fig.classList.toggle("has-active", !!active);
   for (const node of pieces()) node.classList.toggle("is-active", !!active && node.dataset.part === active.id);
   wheel.go(ENTRIES.indexOf(active));
-  history.replaceState(null, "", "#" + (active ? active.id : ""));   // only the #part changes, so it works from file:// too
+  // the address says which model and which part. The path stays the same, so it works from file:// too
+  history.replaceState(null, "", (BUILT.trained === 0 ? "?before" : location.pathname) + "#" + (active ? active.id : ""));
 
   document.getElementById("panel-kind").textContent = active ? number(active) + " · " + active.kind : "overview";
   document.getElementById("panel-name").textContent = active ? active.name : "The pipeline";
   document.getElementById("panel-about").textContent = active ? active.about
-    : "Each block is one part of the model, in the order the text passes through it. A built part is a block of glass, and the light inside it is what it really holds: words, tokens or numbers (a sample, when there are thousands). The dark ones are still to come. Pick any part to see what it does.";
+    : "Each block is one part of the model, in the order the text passes through it. A built part is a block of glass, and the light inside it is what it really holds: words, tokens or numbers (a sample, when there are thousands). The dark ones are still to come. Pick any part to see what it does." + whichModel();
   const data = active && BUILT[active.id];
   const flowBox = document.getElementById("panel-flow");       // what comes into the part and what goes out
   flowBox.replaceChildren();
@@ -506,18 +532,39 @@ function select(id) {
     pair.append(dt, dd);
     facts.append(pair);
   }
-  const view = document.getElementById("panel-view");
+  const view = document.getElementById("panel-view"), carry = turned && carryOver(view);
   view.replaceChildren();
   if (data && typeof VIEWS !== "undefined" && VIEWS[active.id]) VIEWS[active.id](data, view);
-  arrive(document.getElementById("panel"), view);
+  if (turned) carry(); else arrive(document.getElementById("panel"), view);
 
   say(active);
   roomy = LINE.map(([part], i) => pictured.includes(i) && inView.includes(part) ? 1 : 0);      // their faces are to be seen whole
-  if (active) setOpen(true); else run();
-  if (active !== before && active?.id === "next") sendArm();
-  if (active !== before && active?.id === "backprop" && branches.length) sendBlame();
-  if (active !== before) scrollTo({ top: 0, behavior: still ? "auto" : "smooth" });   // a new part is read from its start
-  centre();
+  if (active && !turned) setOpen(true); else run();
+  if (fresh && active?.id === "next") sendArm();
+  if (fresh && active?.id === "backprop" && branches.length) sendBlame();
+  if (moved) scrollTo({ top: 0, behavior: still ? "auto" : "smooth" });   // a new part is read from its start
+  if (!turned) centre();
+}
+
+// ---- the switch: the model before any training, or after ----------------------
+
+const choices = MODELS.map((model) => {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = nameOf(model);
+  button.addEventListener("click", () => turnTo(model));
+  return button;
+});
+document.getElementById("switch").append(...choices);
+const markChoice = () => choices.forEach((button, i) => button.setAttribute("aria-pressed", MODELS[i].trained === DATA.trained));
+
+// The page shows the other model in the same place: the same part, with all that the visitor chose, at the same scroll.
+function turnTo(model) {
+  if (model.trained === DATA.trained) return;
+  putOnShow(model);
+  markChoice();
+  select(active?.id, true);
+  lightUp();
 }
 
 const ENTRIES = [null, ...PARTS];              // what each name on the wheel stands for; the first is the whole pipeline
@@ -549,6 +596,7 @@ document.addEventListener("keydown", (e) => {
 // ---- start ------------------------------------------------------------------
 
 draw();
+markChoice();
 select(location.hash.slice(1));                // a link can point straight at a part
 setOpen(true);
 lightUp();
