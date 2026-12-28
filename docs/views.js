@@ -164,12 +164,12 @@ const verdict = (name, checks, agrees) => {
   return p;
 };
 
-// a grid of coloured cells as one SVG; value(r, c) is the number shown in each cell
+// a grid of coloured cells as one SVG; value(r, c) is the number shown in each cell. Without a colour it draws none, and is only what lies over them
 const heatGrid = (rows, cols, px, py, gutter, colour, value) => {
   const W = gutter + cols * px, H = rows * py;
   const svg = svgNode("svg", { class: "heat", viewBox: "0 0 " + W + " " + H, role: "img" });
-  let paint;
-  if (rows * cols > 500) {
+  let paint = () => {};
+  if (colour && rows * cols > 500) {
     // A big table is one picture, with the lines between the cells drawn over it.
     // One element for each of thousands of cells makes a part slow to open on a small machine.
     const image = svgNode("image", { x: gutter, width: cols * px, height: H, preserveAspectRatio: "none" });
@@ -178,7 +178,7 @@ const heatGrid = (rows, cols, px, py, gutter, colour, value) => {
     for (let r = 1; py > 2 && r <= rows; r++) lines += "M" + gutter + " " + (r * py - 0.5) + "H" + W;
     svg.append(image, svgNode("path", { class: "gaps", d: lines }));
     paint = () => image.setAttribute("href", tablePicture(rows, cols, colour, value));
-  } else {
+  } else if (colour) {
     const group = svgNode("g", { "shape-rendering": "crispEdges" });
     const rects = [];
     for (let r = 0; r < rows; r++) {
@@ -265,16 +265,16 @@ const numberList = (noun = "numbers", digits = 3) => {
   return { node, fill };
 };
 
-// the drop-down that lists every token; onPick gets the chosen id
-const tokenPicker = (onPick) => {
+// the drop-down that lists every token with its id, or only some tokens, by their names; onPick gets the chosen id
+const tokenPicker = (onPick, some) => {
   const picker = document.createElement("select");
   picker.setAttribute("aria-label", "Token");
-  DATA.tokenizer.tokens.forEach((t, id) => {
-    const option = document.createElement("option");
+  for (const id of some ?? DATA.tokenizer.tokens.keys()) {
+    const option = document.createElement("option"), t = DATA.tokenizer.tokens[id];
     option.value = id;
-    option.textContent = (id === 0 ? "END" : id === 1 ? "unknown" : NAMED[t] || t) + " · id " + id;
+    option.textContent = (id === 0 ? "END" : id === 1 ? "unknown" : NAMED[t] || t) + (some ? "" : " · id " + id);
     picker.appendChild(option);
-  });
+  }
   picker.addEventListener("change", () => onPick(Number(picker.value)));
   return picker;
 };
@@ -588,8 +588,11 @@ const fitsOf = (ids) => ids.map((id, i) => {
   const chances = chancesAfter(i ? ids[i - 1] : exampleIds().at(-1));      // the text goes on from the example
   return chances[id] / Math.max(...chances);
 });
-// a number that stands among the facts of a part
-const factOf = (id, label) => Number(DATA[id].facts.find(([name]) => name === label)[1].replaceAll(",", ""));
+// A table of what follows what comes as one character for each chance. Its place among these, from 0 to 1, is the square root of the chance.
+const LEVELS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_";
+const rootsOf = (letters) => Array.from(letters, (ch) => LEVELS.indexOf(ch) / (LEVELS.length - 1));
+// One of these chances in words. They were rounded on the way here: a percent can be one off, or two
+const about = (root) => (root ** 2 < 0.005 ? "<1%" : "~" + Math.round(root ** 2 * 100) + "%");
 
 // Puts one of the two models on show. Whatever was worked out from the numbers of the other one, and kept, must go here.
 // What the visitor chose stays: the token, the temperature, the step size.
@@ -651,9 +654,6 @@ const blameColour = (v) => {
   return rgb(UNLIT.map((dark, i) => Math.round(dark + (end[i] - dark) * t)));
 };
 
-// How well a letter fits, as light: from dark to blue. The square root lets a little show already. No letter, no light
-const fitColour = (fit) => (fit === undefined ? "transparent" : rgb(UNLIT.map((dark, i) => Math.round(dark + (POS[i] - dark) * Math.sqrt(fit)))));
-
 // What the model wrote, a tile for each letter with as much light as it fits.
 const letterTiles = (count) => {
   const node = block("wrote");
@@ -679,8 +679,9 @@ const letterTiles = (count) => {
 // The time axis of the training run, the same for every picture of it: how wide the picture is, where the first moment stands, how far it is to the last.
 const AXIS = { wide: 566, from: 44, over: 510 };
 // Lines through the moments of the run, from `low` at the foot to `high`. A strand of light stands under the last line at each moment, any other line lies
-// behind it, wide and faint. levels: [the words, the value] of a line across, dashed if it has words. to(i) puts the dot on the line at a moment.
-const runChart = (tall, low, high, lines, levels, write) => {
+// behind it, wide and faint. levels: [the words, the value] of a line across, dashed if it has words. to(i) puts the light on the line at a moment.
+// With names, one for each, all the lines are alike: each has its own light, and its name beside it where it is halfway up.
+const runChart = (tall, low, high, lines, levels, write, names) => {
   const TOP = 14, H = TOP + tall + 16, values = lines.at(-1), right = AXIS.from + AXIS.over;
   const x = (i) => AXIS.from + AXIS.over * i / (values.length - 1), y = (v) => TOP + (1 - (v - low) / (high - low)) * tall;
   const svg = svgNode("svg", { class: "bars curve", viewBox: "0 0 " + AXIS.wide + " " + H, role: "img" }), add = drawOn(svg), node = block("run-chart", svg);
@@ -693,26 +694,70 @@ const runChart = (tall, low, high, lines, levels, write) => {
     label.className = v === low ? "is-under" : "";                         // out of the way of the line, which ends there
     label.style.top = 100 * y(v) / H + "%";
   }
-  add("path", { class: "strands-up", d: values.map((v, i) => "M" + x(i) + " " + y(v).toFixed(1) + "V" + y(low)).join("") });
-  lines.forEach((line, n) => add("path", { class: line === values ? "line" : "line is-behind", d: "M" + line.map((v, i) => x(i) + " " + y(v).toFixed(1)).join("L") }));
-  const light = [["glow", 8], ["core", 3.5]].map(([name, r]) => add("circle", { class: name, r }));
-  const to = (i) => light.forEach((dot) => { dot.setAttribute("cx", x(i)); dot.setAttribute("cy", y(values[i])); });
+  if (!names) add("path", { class: "strands-up", d: values.map((v, i) => "M" + x(i) + " " + y(v).toFixed(1) + "V" + y(low)).join("") });
+  lines.forEach((line) => add("path", { class: names || line === values ? "line" : "line is-behind", d: "M" + line.map((v, i) => x(i) + " " + y(v).toFixed(1)).join("L") }));
+  names?.forEach((name, n) => {
+    const half = (low + high) / 2, after = lines[n].findIndex((v) => v >= half), [v0, v1] = [lines[n][after - 1], lines[n][after]];
+    const sign = node.appendChild(document.createElement("b")), [far, level] = after < 0 ? [values.length - 1, lines[n].at(-1)] : [after - (v1 - half) / (v1 - v0), half];
+    sign.textContent = name;
+    sign.className = after < 0 ? "is-over" : "";                           // a line that never gets there has its name over its end
+    sign.style.left = 100 * x(far) / AXIS.wide + "%";
+    sign.style.top = 100 * y(level) / H + "%";
+  });
+  const lights = (names ? lines : [values]).map((line) => [line, [["glow", 8], ["core", 3.5]].map(([name, r]) => add("circle", { class: name, r }))]);
+  const to = (i) => lights.forEach(([line, light]) => light.forEach((dot) => { dot.setAttribute("cx", x(i)); dot.setAttribute("cy", y(line[i])); }));
   return { node, svg, to };
 };
-// The writing at every moment as a small mosaic of light, on the same axis: six letters in a row, and the width of one to the next mosaic.
-const runMosaics = (all) => {
-  const PER = 6, cell = AXIS.over / (all.length - 1) / (PER + 1), rows = Math.ceil(Math.max(...all.map((fits) => fits.length)) / PER);
-  return heatGrid(rows, all.length * (PER + 1) - 1, cell, cell, AXIS.from - PER / 2 * cell, fitColour,
-    (r, c) => (c % (PER + 1) < PER ? all[Math.floor(c / (PER + 1))][r * PER + c % (PER + 1)] : undefined)).svg;
+
+// What follows what, as light in dark glass: a row for the token that came last, a column for each that could follow. A ring is as large as the chance in
+// the stories, the light in it as large as the chance the model gives. Large means the area, so the square roots, which is how they come, are the radii.
+const lightTable = (ids, truth) => {
+  const N = ids.length, CELL = 10, EDGE = 14, AIR = 4, MOST = 6.5, SIZE = N * CELL + 2 * AIR, FINE = 2;      // AIR: the glass round the lights. FINE: pixels for one unit
+  const grid = heatGrid(N, N, CELL, CELL, EDGE), add = drawOn(grid.svg);
+  const middle = (n) => (n + 0.5) * CELL, spots = truth.map((_, i) => [middle(i % N), middle(Math.floor(i / N))]);
+  add("path", { class: "rings", d: truth.map((root, i) => {
+    const [x, y] = spots[i], r = MOST * root;
+    return root ** 2 < 0.02 ? "" : "M" + (EDGE + x - r) + " " + y + "a" + r + " " + r + " 0 1 0 " + 2 * r + " 0a" + r + " " + r + " 0 1 0 " + -2 * r + " 0";       // too small a ring is only a speck
+  }).join("") });
+  ids.forEach((id, i) => add("text", { x: EDGE + middle(i), y: -AIR - 6 }, glyph(id)));
+  const letters = ids.map((id, i) => add("text", { x: EDGE - AIR - 6, y: middle(i) - (glyph(id) === SHOWN[" "] ? 3 : 0) }, glyph(id)));      // the sign for a space hangs low
+  // Two pictures of the light: the new one comes on and then the old one goes out. So each moment is drawn once, however long that takes
+  const pictures = [0, 1].map(() => Object.assign(document.createElement("canvas"), { width: FINE * SIZE, height: FINE * SIZE }));
+  const show = (roots) => {
+    const [fresh, old] = pictures.reverse(), ctx = fresh.getContext("2d");
+    ctx.setTransform(FINE, 0, 0, FINE, FINE * AIR, FINE * AIR);
+    ctx.clearRect(-AIR, -AIR, SIZE, SIZE);
+    // The lights, and then the brighter middles of the larger ones. The many small ones are specks: as squares they look the same, and are drawn much faster
+    for (const [part, colour, least] of [[1, rgb(POS), 0.03], [0.5, "#9fd0ff", 0.2]]) {
+      ctx.fillStyle = colour;
+      ctx.beginPath();
+      roots.forEach((root, i) => {
+        const [x, y] = spots[i], r = part * MOST * root;
+        if (root < least) return;
+        if (root < 0.2) return ctx.fillRect(x - 0.9 * r, y - 0.9 * r, 1.8 * r, 1.8 * r);
+        ctx.moveTo(x + r, y);
+        ctx.arc(x, y, r, 0, 2 * Math.PI);
+      });
+      ctx.fill();
+    }
+    fresh.className = "is-lit";
+    old.className = "";
+    // a letter on the left lights up as its row comes close to that of the stories. How far off it is: half of all the differences
+    letters.forEach((letter, r) => {
+      const off = truth.slice(r * N, (r + 1) * N).reduce((sum, root, c) => sum + Math.abs(root ** 2 - roots[r * N + c] ** 2), 0) / 2;
+      letter.style.setProperty("--known", clamp((0.3 - off) / 0.2).toFixed(2));
+    });
+  };
+  return { node: block("known-table", ...pictures, grid.svg), grid, show };
 };
 // The run in three acts: [the name, the first moment, what happens]. Until the model beats one that only knows how common each token is, it may not have looked
 // at the last token at all. The last act begins when almost nothing is left to gain: 2 in 100 of all that there was.
 const actsOf = (losses, noIdea, common, floor) => {
   const [often, next] = DATA.text.alphabet.map(([ch]) => NAMED[ch] || '"' + ch + '"');
   return [
-    ["first: which tokens are common", 0, "It is finding out which tokens are common, such as " + often + " and " + next + ". Its guess is still about the same, whatever token came last."],
-    ["then: what follows what", losses.findIndex((loss) => loss < common), "Now the last token counts: it is finding out what tends to follow each one. The common tokens come first."],
-    ["last: the rare cases", losses.findIndex((loss) => loss - floor < 0.02 * (noIdea - floor)), "The loss hardly falls any more, but the model still learns: the rare cases come last."],
+    ["first: which tokens are common", 0, "It is finding out which tokens are common, such as " + often + " and " + next + ": their columns light up. Every row is still about the same, whatever token came last."],
+    ["then: what follows what", losses.findIndex((loss) => loss < common), "Now the last token counts: the rows begin to differ, and the light moves into the rings. The rows at the top, those of the common tokens, come first."],
+    ["last: the rare cases", losses.findIndex((loss) => loss - floor < 0.02 * (noIdea - floor)), "The loss hardly falls any more, but the model still learns. The rows at the bottom come last: those tokens are rare."],
   ].filter(([, from]) => from >= 0);
 };
 
@@ -1505,25 +1550,58 @@ const VIEWS = {
   },
 
   training(data, box) {
-    const [steps, onTraining, onUnseen, wrote, sure] = [0, 1, 2, 3, 4].map((n) => data.moments.map((row) => row[n])), end = steps.length - 1;
-    const [q, u] = data.pair, levels = DATA.loss.levels.slice(1), [noIdea, common, floor] = levels.map(([, value]) => value);
+    const [steps, onTraining, onUnseen, wrote] = [0, 1, 2, 3].map((n) => data.moments.map((row) => row[n])), end = steps.length - 1;
+    const levels = DATA.loss.levels.slice(1), [noIdea, common, floor] = levels.map(([, value]) => value);
     const inWords = (n) => n.toLocaleString("en-US"), stepsIn = (n) => inWords(n) + (n === 1 ? " step" : " steps");
     const reading = (words = "") => Object.assign(document.createElement("b"), { textContent: words });
-    const atOnce = factOf("training", "pieces of text in a step") * factOf("training", "tokens in a piece");       // the tokens one step reads
-    const inText = factOf("ids", "tokens in the training text"), inStory = inText / factOf("text", "stories");
+    const atOnce = data.pieces * data.piece, inStory = data.tokens / data.stories;       // how many tokens one step reads, and how many a story has
 
     // the screen: how far the training is, and what the model writes then
     const count = reading(), unit = document.createElement("span"), head = block("run-count", count, unit), read = note(""), screen = letterTiles(Math.max(...wrote.map((ids) => ids.length))), fits = wrote.map(fitsOf);
+
+    // all it knows: the table of what follows what, and one of its rows pulled out
+    const ids = data.common, N = ids.length, truth = rootsOf(data.counted), tables = data.follows.map(rootsOf);
+    const table = lightTable(ids, truth), frameRow = table.grid.frame("picked");
+    const bars = document.createElement("ol"), five = Array.from({ length: 5 }, () => {
+      const li = bars.appendChild(document.createElement("li")), [letter, tube, meter, value] = ["b", "span", "span", "i"].map((tag) => li.appendChild(document.createElement(tag)));
+      tube.className = "tube";
+      meter.className = "meter";
+      return { letter, tube, meter, value };
+    });
+    bars.className = "top5 tubes";
+    let picked = 0, row = 0;                         // the row the visitor chose, and the one pulled out now: that under the pointer, if there is one
+    const showRow = (r = row) => {
+      row = r;
+      picker.value = ids[r];
+      frameRow(r, 0, 1, N);
+      const at = (roots, c) => roots[row * N + c], order = ids.map((_, c) => c).sort((a, b) => at(truth, b) - at(truth, a)).slice(0, five.length);
+      const most = Math.max(...[truth, ...tables].flatMap((roots) => order.map((c) => at(roots, c)))), wide = (root) => 100 * (root / most) ** 2 + "%";      // one scale for all moments, so that only the light moves
+      five.forEach(({ letter, tube, meter, value }, n) => {
+        const now = at(tables[moment], order[n]);
+        letter.textContent = glyph(ids[order[n]]);
+        tube.style.width = wide(at(truth, order[n]));
+        meter.style.width = wide(now);
+        value.textContent = about(now);
+      });
+    };
+    const pick = (r) => {
+      picked = r;
+      const t = exampleIds().indexOf(ids[r]);
+      if (t >= 0 && exampleIds()[chosen] !== ids[r]) choose(t);              // a token of the example is picked in every part
+      showRow(r);
+    };
+    const picker = tokenPicker((id) => pick(ids.indexOf(id)), ids);
+    picker.setAttribute("aria-label", "The token that came last");
+    pointAt(table.grid, { clear: () => showRow(picked) }, (r) => r !== row && showRow(r), pick);
 
     // the time axis: a slider, and all that is known of the moments under it
     const slider = Object.assign(document.createElement("input"), { type: "range", min: 0, max: end, step: 1 });
     slider.setAttribute("aria-label", "Moment of the training");
     const loss = runChart(104, floor, noIdea, [onTraining, onUnseen], levels, (v) => v.toFixed(2)), [unseen, seen] = [reading(), reading()];
     loss.svg.setAttribute("aria-label", "The loss on unseen text falls from " + onUnseen[0].toFixed(2) + " to " + onUnseen[end].toFixed(2) + ", fast at first and then more and more slowly.");
-    const rare = runChart(48, 0, 1, [sure], [["", 1], ["", 0]], (v) => v * 100 + "%"), chance = reading();
-    rare.svg.setAttribute("aria-label", "The chance of " + tokenName(u) + " after " + tokenName(q) + " rises from " + percent(sure[0]) + " to " + percent(sure[end]) + ".");
-    const mosaics = runMosaics(fits);
-    mosaics.setAttribute("aria-label", "What the model wrote at each of the " + steps.length + " moments, as light: dark at first, and brighter towards the end.");
+    const pairs = runChart(60, 0, 1, data.pairs.map((pair) => pair[4]), [["", 1], ["", 0]], (v) => v * 100 + "%", data.pairs.map(([a, b]) => glyph(a) + glyph(b)));
+    pairs.svg.setAttribute("aria-label", "The chance of the second token after the first, for five pairs. It first reaches a half at step: " +
+      data.pairs.map(([a, b, , , sure]) => tokenName(a) + " then " + tokenName(b) + ", " + (steps[sure.findIndex((v) => v >= 0.5)]?.toLocaleString("en-US") ?? "never")).join("; ") + ".");
     const ticks = block("run-ticks", ...steps.flatMap((n, i) => {
       if (!/^(0|10*)$/.test(n)) return [];           // only 0, 1, 10, 100 and so on
       const tick = document.createElement("span");
@@ -1533,30 +1611,34 @@ const VIEWS = {
       return [tick];
     }));
     const tracks = block("run-tracks", heading("The loss on unseen text: ", unseen, ", on the training text: ", seen), loss.node,
-      heading("The chance of ", reading(tokenName(u)), " after ", reading(tokenName(q)), ": ", chance), rare.node,
-      caption("What it wrote at each moment"), mosaics, ticks);
+      caption("How sure it is of five pairs"), pairs.node, ticks);
     const acts = actsOf(onUnseen, noIdea, common, floor), names = acts.map(([name]) => Object.assign(document.createElement("span"), { textContent: name }));
     const actRow = block("run-acts", ...names), story = note(""), film = block("run", slider, tracks, actRow);
     actRow.style.gridTemplateColumns = acts.map(([, from], n) => (acts[n + 1]?.[1] ?? steps.length) - from + "fr").join(" ");
-    for (const node of [head, read, film, story]) node.setAttribute("aria-live", "off");       // or every moment would be read out while the run is replayed
+    const signs = block("known-signs", ...["seen in the stories", "expected by the model"].map((words) => Object.assign(document.createElement("span"), { textContent: words })));
+    const knows = block("known", table.node, block("known-side", signs, story, block("known-row", heading("After ", picker), bars)));
+    for (const node of [head, read, knows, film]) node.setAttribute("aria-live", "off");       // or every moment would be read out while the run is replayed
 
     const show = () => {
       const now = steps[moment], tokens = now * atOnce, act = acts.findLastIndex(([, from]) => from <= moment);
       count.textContent = inWords(now);
       unit.textContent = now === 1 ? " step" : " steps";
-      read.textContent = now ? inWords(tokens) + " tokens read, about as many as in " + inWords(Number((tokens / inStory).toPrecision(2))) + " stories" : "nothing read yet";
+      read.textContent = now ? inWords(tokens) + " tokens read, about " + inWords(Number((tokens / inStory).toPrecision(2))) + " stories' worth" : "nothing read yet";
       screen.show(wrote[moment], fits[moment]);
       screen.node.setAttribute("aria-label", "After " + stepsIn(now) + " it writes: " + wrote[moment].map(glyph).join(""));
       slider.value = moment;
       slider.setAttribute("aria-valuetext", "after " + stepsIn(now) + ", loss " + onUnseen[moment].toFixed(2));
       film.style.setProperty("--at", moment / end);
       loss.to(moment);
-      rare.to(moment);
+      pairs.to(moment);
+      table.show(tables[moment]);
+      table.grid.svg.setAttribute("aria-label", "What follows what " + (now ? "after " + stepsIn(now) : "before any training") + ": a row for each of the " + N + " most common tokens, and in it a light for each that could follow.");
+      showRow();
       unseen.textContent = onUnseen[moment].toFixed(4);
       seen.textContent = onTraining[moment].toFixed(4);
-      chance.textContent = percent(sure[moment]);
       names.forEach((name, n) => name.classList.toggle("is-now", n === act));
-      story.textContent = now ? acts[act][2] : "No training yet: every number is random, so it writes noise.";
+      story.textContent = !now ? "No training yet: a little light everywhere, and empty rings. It writes noise."
+        : moment === end ? "The light fills the rings: the model expects what the stories do. Seeing only the last token, it can learn hardly more than this." : acts[act][2];
       const other = MODELS.find(({ trained }) => trained === now && trained !== DATA.trained);
       if (other) story.append(" ", actionLink("Show this model in every part", () => {
         turnTo(other);
@@ -1564,17 +1646,17 @@ const VIEWS = {
       }));
     };
 
-    // To a moment: here, and on the stairs in the drawing
-    const go = (to) => { moment = to; replayed = true; show(); run(); };
+    // To a moment: on the stairs in the drawing, and here. The drawing goes first: it asks how large it is, and after show() the browser would have to work that out anew
+    const go = (to) => { moment = to; replayed = true; run(); show(); };
     // The run is replayed moment by moment. In the drawing a light goes round the loop from each to the next
     const WATCH = "Watch it learn", BEAT = 460;      // ms from one moment to the next
     let coming = 0;                                  // the timer of the next moment, 0 when the run stands still
-    const halt = () => { clearTimeout(coming); coming = 0; button.textContent = WATCH; };
+    const halt = () => { if (coming) { clearTimeout(coming); coming = 0; button.textContent = WATCH; } };
     const onward = () => {
       if (!film.isConnected) return;                 // the visitor has gone to another part
       if (moment === end) return halt();
-      go(moment + 1);
       sendBlame(BEAT);
+      go(moment + 1);
       coming = setTimeout(onward, BEAT);
     };
     const play = () => {
@@ -1584,37 +1666,42 @@ const VIEWS = {
     };
     const { node: buttons, buttons: [button] } = actionRow([WATCH, () => (coming ? halt() : play())]);
     slider.addEventListener("input", () => { halt(); go(Number(slider.value)); });
-    const pick = (e) => {                            // everything under the slider can be pressed and dragged too
+    const press = (e) => {                           // everything under the slider can be pressed and dragged too
       const { left, width } = tracks.getBoundingClientRect();
       halt();
       go(Math.round(clamp(((e.clientX - left) / width * AXIS.wide - AXIS.from) / AXIS.over) * end));
     };
-    tracks.addEventListener("click", pick);
-    tracks.addEventListener("pointermove", (e) => { if (e.buttons) pick(e); });
-    // The first time it is replayed by itself: once the writing can be seen, and the first light has gone round the loop
+    tracks.addEventListener("click", press);
+    tracks.addEventListener("pointermove", (e) => { if (e.buttons) press(e); });
+    // The first time it is replayed by itself: once half of the table can be seen, and the first light has gone round the loop
     if (!still && !replayed && moment === end) {
       const eye = new IntersectionObserver(([{ isIntersecting }]) => {
         if (!isIntersecting) return;
         eye.disconnect();
         setTimeout(() => { if (film.isConnected && !replayed) play(); }, touring() ? ROUND : 600);
-      }, { threshold: 1 });
-      eye.observe(screen.node);
+      }, { threshold: 0.5 });
+      eye.observe(table.node);
     }
 
-    const gap = Math.max(...onUnseen.map((v, i) => Math.abs(v - onTraining[i]))), letter = DATA.tokenizer.tokens[q], capital = DATA.tokenizer.tokens.indexOf(letter.toUpperCase());
-    const perStep = Math.round(atOnce * new Map(DATA.text.alphabet).get(letter) / inText);     // how many of the tokens in a step are the first of the pair
+    const gap = Math.max(...onUnseen.map((v, i) => Math.abs(v - onTraining[i]))), [often, rare] = [data.pairs[0], data.pairs.at(-1)], counts = new Map(DATA.text.alphabet);
     const linked = (words, id) => { const p = note(words); p.append(partLink(id), "."); return p; };
+    const more = document.createElement("details");
+    more.className = "numbers";
+    more.append(Object.assign(document.createElement("summary"), { textContent: "More about these pictures" }),
+      note("The table holds the " + N + " most common tokens, the most common first. Of 100 tokens in the stories, almost " + Math.ceil(100 * ids.reduce((sum, id) => sum + (counts.get(DATA.tokenizer.tokens[id]) ?? 0), 0) / data.tokens) +
+        " are one of these. A letter on the left lights up as its row comes close to that of the stories."),
+      linked("Each letter it writes is drawn from the row of the one before it. The luck is the same at every moment, so only the model differs. How a letter is drawn is shown in ", "next"),
+      note("The loss says how surprised the model is by the token that really comes next. Unseen text is other stories: the model never trains on them. The wide line behind is the loss on the text it does train on. The two are never more than " + gap.toFixed(4) + " apart, so the model is not learning the stories by heart."),
+      note("In the drawing, each of the " + steps.length + " moments is a stair, as high as the loss still is above the lowest this model can reach. The light stands on the one you see here."));
     box.append(block("run-head", head, ...(still ? [] : [buttons])), read,                    // without motion there is nothing to watch: the slider does it all
       heading("What it writes after ", reading('"' + DATA.text.start.slice(0, DATA.text.example) + '"')), screen.node,
-      note("The brighter a letter, the better it fits after the one before it."), film, story,
-      note("The loss says how surprised the model is by the token that really comes next. Unseen text is other stories, kept apart: the model never trains on them. The wide line behind is the loss on the text it does train on. The two are never more than " +
-        gap.toFixed(4) + " apart, so the model is not learning the stories by heart."),
-      note(tokenName(q) + " is rare: of the " + inWords(atOnce) + " tokens in a step, about " + perStep + " are " + tokenName(q) + ". So the model learns late what follows it, when the loss hardly moves any more." +
-        (capital < 0 || capital === q ? "" : " " + tokenName(capital) + " is rarer still: even after " + stepsIn(steps[end]) + ", " + tokenName(u) + " gets only " + percent(chancesAfter(capital)[u]) + " there.")),
+      note("The brighter, the better it fits the letter before it."),
+      caption("All it knows: what follows what"), note("Down: the last token. Across: the next one."), knows, film,
+      note("In the stories, the second of each pair comes after the first at least " + Math.floor(100 * Math.min(...data.pairs.map((pair) => pair[3]))) + " times in 100. But " + tokenName(often[0]) + " is there " + inWords(often[2]) +
+        " times and " + tokenName(rare[0]) + " only " + inWords(rare[2]) + " times: the rarer a token, the later the model learns what follows it."),
       linked("After " + stepsIn(steps[end]) + " it still does not write English. More steps would hardly help: the loss is at " + onUnseen[end].toFixed(4) +
-        ", and a model that sees only the last token cannot get below " + floor.toFixed(4) + ". It has to look further back. That will be the work of ", "attention"),
-      linked("At every moment the same random points are drawn, so only the model differs. A letter is brightest where the trained model finds none likelier. How a point picks a letter is shown in ", "next"),
-      note("The first two of the " + steps.length + " moments are " + stepsIn(steps[1] - steps[0]) + " apart, the last two " + stepsIn(steps[end] - steps[end - 1]) + ": the model changes fastest at the start. In the drawing each is a stair, as high as the loss still is above the lowest this model can reach. The light stands on the one you see here."));
+        ", and a model that sees only the last token cannot get below " + floor.toFixed(4) + ". It has to look further back. That will be the work of ", "attention"), more);
+    pick(Math.max(ids.indexOf(exampleIds()[chosen]), 0));
     show();
   },
 

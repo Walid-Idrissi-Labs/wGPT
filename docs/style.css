@@ -935,7 +935,7 @@ select {
 .levels .is-model b { color: var(--ink); }
 .levels .is-model .meter { background: var(--accent-hi); }
 
-/* ---- the training loop: what the model writes, and one time axis for all that is known of the run ---- */
+/* ---- the training loop: what the model writes, all it knows, and one time axis for the run ---- */
 
 /* one step as a ring. Its light is a picture that turns behind the words: only the turning costs anything, and that next to nothing */
 .cycle {
@@ -1002,6 +1002,52 @@ select {
 .wrote span:empty { visibility: hidden; }
 .wrote .is-special { font-size: 8px; }
 
+/* All it knows: a table of light in dark glass, and beside it what happens now and one row pulled out. Where there is no room beside it, under it */
+.known { display: flex; flex-wrap: wrap; gap: 14px 24px; margin-top: 28px; }
+
+/* the picture over the light is 374 units wide and 360 high, and the glass reaches 4 units past the lights on every side */
+.known-table { position: relative; flex: 1 1 340px; align-self: flex-start; max-width: 374px; margin-right: 4px; }      /* never stretched: the lights would leave their rings */
+
+.known-table::before,
+.known-table canvas {
+  position: absolute;
+  left: calc(100% * 10 / 374);
+  top: calc(100% * -4 / 360);
+  width: calc(100% * 368 / 374);
+  height: calc(100% * 368 / 360);
+}
+
+.known-table::before { content: ""; border: 1px solid rgba(184, 176, 255, 0.4); border-radius: 8px; background: #0f0e22; }
+.known-table canvas { opacity: 0; transition: opacity 0.25s 0.15s; }       /* the old light goes out once the new one is on */
+.known-table .is-lit { opacity: 1; transition: opacity 0.2s; }
+.known-table .heat { position: relative; }
+.known-table .rings { fill: none; stroke: var(--accent-hi); stroke-width: 0.8; stroke-opacity: 0.6; pointer-events: none; }
+.known-table text { fill: color-mix(in srgb, var(--ink) calc(var(--known, 0) * 100%), var(--ink-3)); font-size: 9px; text-anchor: middle; }
+
+.known-side { display: flex; flex: 1 1 170px; container-type: inline-size; flex-direction: column; gap: 12px; }
+.known-side .key { min-height: 4.8em; margin: 0; color: var(--ink-2); }      /* three lines, so that what is below stays where it is */
+@container (max-width: 240px) { .known-side .key { min-height: 9.6em; } }     /* six, where it stands beside the table */
+.known-side .flow-link { text-align: left; }
+
+/* what the rings are, and what the light */
+.known-signs { display: flex; flex-wrap: wrap; gap: 4px 18px; color: var(--ink-3); font-size: 13px; }
+.known-signs span { display: flex; align-items: center; gap: 8px; }
+.known-signs span::before { content: ""; box-sizing: border-box; width: 11px; height: 11px; border: 1px solid var(--accent-hi); border-radius: 50%; }
+.known-signs :last-child::before { border: 0; background: radial-gradient(#9fd0ff 35%, #338ced 38%); }
+
+.known-row { margin-top: auto; }                /* level with the foot of the table */
+.known-row .caption { display: flex; align-items: center; gap: 8px; margin: 0 0 10px; }
+.known-row select { flex: 1; min-width: 0; padding: 4px 12px; }
+
+/* a bar is a tube of glass, as long as the chance in the stories. The light in it is what the model gives */
+.tubes { gap: 8px; margin: 0; max-width: none; }
+.tubes li { grid-template-columns: 22px 1fr 46px; }
+.tubes .tube,
+.tubes .meter { grid-row: 1; grid-column: 2; }
+.tubes .tube { box-sizing: content-box; height: 10px; padding: 0 2px; border: 1px solid rgba(198, 190, 255, 0.6); border-radius: 6px; background: #0f0e22; transition: width 0.3s; }
+.tubes .meter { z-index: 1; margin: 0 3px; }
+.tubes i { grid-column: 3; }
+
 /* The time axis. In the pictures, 566 units wide, the first moment stands at 44 and the last at 554. --at runs from 0 to 1 between them */
 .run {
   --from: 7.774%;
@@ -1055,6 +1101,18 @@ select {
 }
 
 .run-chart .is-under { transform: translateY(3px); }
+
+/* the name of a line, beside it */
+.run-chart b {
+  position: absolute;
+  z-index: 1;
+  transform: translate(calc(-100% - 3px), calc(-100% - 1px));       /* up and to the left of where it is halfway up */
+  color: var(--ink);
+  font: 12px/1 var(--mono);
+  text-shadow: 0 0 3px var(--page), 0 0 3px var(--page);
+}
+
+.run-chart .is-over { transform: translate(-50%, calc(-100% - 12px)); }
 .curve .glow { fill: var(--accent); fill-opacity: 0.45; }
 .curve .core { fill: #f2f0ff; }
 
@@ -1075,12 +1133,10 @@ select {
 
 .run-acts span { padding-top: 6px; border-top: 2px solid var(--edge); }
 .run-acts .is-now { border-color: var(--accent); color: var(--ink); }
-.run + .key { min-height: 3.2em; color: var(--ink-2); }      /* two lines, so that what is below stays where it is */
 
 /* words that need a second line are shared out over the two: no number and no word stands there alone */
 .run-head ~ .caption,
 .wrote + .key,
-.run + .key,
 .run-tracks .caption { text-wrap: balance; }
 
 /* ---- the temperature slider, and the table that follows the steps of softmax ---- */
@@ -1184,7 +1240,6 @@ input[type="range"]:focus-visible::-moz-range-thumb { background: var(--accent-h
 .heat .hover-cell { transition: none; }
 .bars .bar { transition: y 0.35s cubic-bezier(0.2, 0.7, 0.2, 1), height 0.35s cubic-bezier(0.2, 0.7, 0.2, 1), fill 0.35s; }
 .column-mark span { transition: left 0.22s; }
-.wrote span { transition: background 0.25s, color 0.25s; }
 .run-acts span { transition: border-color 0.25s, color 0.25s; }
 .columns button { transition: border-color 0.2s, background 0.2s, color 0.2s; }
 
@@ -1294,7 +1349,9 @@ input[type="range"]:focus-visible::-moz-range-thumb { background: var(--accent-h
   .run-chart span { font-size: 10px; }
   .run-chart span:nth-child(3) { width: 46%; text-align: right; }      /* the middle one in two lines: in one it would lie on the curve */
   .run-count b { font-size: 26px; }
+  .run-head + .key { font-size: clamp(12px, 3.4vw, 13px); }      /* it stays on one line, however many tokens */
   #panel-flow .cycle .caption { padding: 13px 14px; }
+  .tubes li:nth-child(n + 4) { display: none; }      /* three of the five, for the slider to stay in sight */
   .wrote span { height: 24px; font-size: 13px; line-height: 24px; }
   .wrote .is-special { font-size: 6px; }
 

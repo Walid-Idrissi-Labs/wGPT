@@ -25,6 +25,9 @@ ROOT = Path(__file__).resolve().parent
 SEED = 0                    # the same seed gives the same starting numbers on every run
 EXAMPLE = 24                # how many tokens of the training text the page follows through every part
 WRITING_SEED = 1            # the luck the model writes with at each moment of its training. With this one no moment draws END, so each writes its full length
+COMMON = 36                 # how many of the most common tokens the table of "what follows what" shows. Together they are nearly 99 in 100 of all tokens
+LEVELS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_"    # a chance in that table is written as one of these 64 characters
+WATCHED = (", ", "ve", "On", "qu", "Qu")    # five pairs to follow through the run. In the stories the second character nearly always comes after the first. The first ones are common, the last ones rare
 
 
 def link(thing):
@@ -63,6 +66,13 @@ def largest(array):
     return round(float(np.abs(array).max()), 4)
 
 
+def as_letters(chances):
+    """A table of chances as one string, a character for each. The scale follows the square root, so the small chances keep their detail."""
+    levels = np.rint((len(LEVELS) - 1) * np.sqrt(chances)).astype(int).ravel()
+    assert np.abs((levels / (len(LEVELS) - 1)) ** 2 - chances.ravel()).max() < 0.016    # read back, no chance is off by more than 1.6 in 100
+    return "".join(LEVELS[level] for level in levels)
+
+
 # ---- text: what prepare.py counted ----
 report = json.loads((DATA / "report.json").read_text())["train"]
 alphabet = sorted(report["counts"].items(), key=lambda pair: -pair[1])     # most common first
@@ -94,15 +104,23 @@ def model_at(moment):
     return model
 
 
-# ---- the run itself, moment by moment: the two losses, what the model wrote then, and one thing it learned ----
-q, u = (int(token) for token in tokenizer.encode("qu"))                    # in English "u" follows "q". How sure of that is the model?
-moments = []
+# ---- the run itself, moment by moment: the two losses, what the model wrote then, and what it expected after every token ----
+alone = np.arange(config.vocab_size)[:, None]                              # every token as a text of its own, (V, 1): what does the model expect after each?
+moments, tables = [], []
 for moment, steps in enumerate(run["steps"]):
     then = model_at(moment)
     wrote = then.generate(train[:EXAMPLE], 60, np.random.default_rng(WRITING_SEED))[EXAMPLE:]       # the same seed every time: the same luck, another model
-    sure = softmax(then.forward(np.array([[q]]))[0, 0])[u]                 # the chance it gives "u" after "q"
-    moments.append([int(steps), round(float(run["train_loss"][moment]), 4), round(float(run["valid_loss"][moment]), 4), wrote.tolist(), round(float(sure), 4)])
+    moments.append([int(steps), round(float(run["train_loss"][moment]), 4), round(float(run["valid_loss"][moment]), 4), wrote.tolist()])
+    tables.append(softmax(then.forward(alone)[:, 0]))                      # (V, V): a row for the token before, in it the chance of each token after. This model sees one token, so this table is all it knows
+    assert np.allclose(tables[-1][train[0]], softmax(then.forward(train[None, :1])[0, 0]), atol=1e-6)      # asked about every token at once, it says what it says about one alone: here the first of the text
 assert all(len(row[3]) == 60 for row in moments), "a moment drew END and wrote less: try another WRITING_SEED"
+tables = np.array(tables)                                                  # (moments, V, V)
+often = pairs.sum(axis=1)                                                  # how often each token comes before another one in the training text
+counted = pairs / np.maximum(often[:, None], 1)                            # the same table counted in the stories: what the model is trying to reach
+common = np.argsort(-often, kind="stable")[:COMMON]                        # the most common tokens, most common first
+among = np.ix_(common, common)                                             # their rows and their columns
+watched = [[a, b, int(often[a]), round(float(counted[a, b]), 4), rounded(tables[:, a, b])]      # the two tokens, how often the first is seen, how often the second then follows it in the stories, and in the model at each moment
+           for a, b in (tokenizer.encode(pair).tolist() for pair in WATCHED)]
 training = {                                                               # the same for every model the page shows: it tells of the run, not of one moment
     "code": link(fit),
     "facts": [
@@ -112,8 +130,15 @@ training = {                                                               # the
         ["tokens read in all", f"{MOMENTS[-1] * BATCH_SIZE * CONTEXT:,}"],
         ["step size", f"{LEARNING_RATE:g}"],
     ],
-    "moments": moments,                                                    # steps taken, loss on the training text, loss on unseen text, the tokens written after the example, the chance of the second token of the pair after the first
-    "pair": [q, u],
+    "moments": moments,                                                    # steps taken, loss on the training text, loss on unseen text, the tokens written after the example
+    "pieces": BATCH_SIZE,                                                  # four numbers for the page to count with: pieces of text in a step,
+    "piece": CONTEXT,                                                      # tokens in a piece,
+    "tokens": len(train),                                                  # tokens in the training text,
+    "stories": report["kept"],                                             # and stories in it
+    "common": common.tolist(),                                             # the tokens of the next two tables: their rows, and their columns
+    "follows": [as_letters(table[among]) for table in tables],             # what follows what in the model, at each moment
+    "counted": as_letters(counted[among]),                                 # and in the stories
+    "pairs": watched,
 }
 
 
