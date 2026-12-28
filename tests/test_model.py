@@ -1,29 +1,37 @@
-"""Tests for the GPT model: config defaults, table shapes, the embedding start, forward, position rules, and generate."""
+"""Tests for the GPT model: config defaults, table shapes, the embedding start, forward through the embedding, MLP and unembedding, position rules, and generate."""
 
 import numpy as np
 
 from wgpt.embedding import Embedding
+from wgpt.linear import Linear
+from wgpt.mlp import MLP
 from wgpt.model import GPT, Config
 
 VOCAB, D = 87, 64
 
 
 def test_config_defaults_and_override():
-    """d_model defaults to 64; an explicit d_model is kept and sets the table sizes."""
+    """d_model defaults to 64; an explicit d_model is kept and sets the table sizes, the MLP included."""
     assert Config(vocab_size=VOCAB).d_model == 64
     small = Config(vocab_size=VOCAB, d_model=16)
     assert small.d_model == 16
     model = GPT(small, np.random.default_rng(0))
     assert model.embedding.weight.shape == (VOCAB, 16)
     assert model.unembedding.weight.shape == (16, VOCAB)
+    assert model.mlp.hidden.weight.shape == (16, 64)
+    assert model.mlp.out.weight.shape == (64, 16)
 
 
 def test_table_shapes_for_default_config():
-    """embedding.weight is (vocab, d_model); unembedding weight is (d_model, vocab) and bias is (vocab,)."""
+    """embedding.weight is (87, 64); unembedding is (64, 87) and (87,); the MLP hidden layer is (64, 256) and (256,), its out layer (256, 64) and (64,)."""
     model = GPT(Config(vocab_size=VOCAB), np.random.default_rng(0))
     assert model.embedding.weight.shape == (VOCAB, D)
     assert model.unembedding.weight.shape == (D, VOCAB)
     assert model.unembedding.bias.shape == (VOCAB,)
+    assert model.mlp.hidden.weight.shape == (64, 256)
+    assert model.mlp.hidden.bias.shape == (256,)
+    assert model.mlp.out.weight.shape == (256, 64)
+    assert model.mlp.out.bias.shape == (64,)
 
 
 def test_embedding_table_matches_a_plain_embedding():
@@ -34,14 +42,75 @@ def test_embedding_table_matches_a_plain_embedding():
 
 
 def test_forward_shape_and_formula():
-    """Logits for (2, 5) ids are (2, 5, 87) float32 and equal table[ids] @ unembedding + bias."""
+    """Logits for (2, 5) ids are (2, 5, 87) float32 and equal embedding, then the MLP added on top, then unembedding."""
     model = GPT(Config(vocab_size=VOCAB), np.random.default_rng(0))
     ids = np.array([[1, 4, 86, 0, 7], [3, 3, 50, 12, 9]], dtype=np.uint16)
     logits = model.forward(ids)
     assert logits.shape == (2, 5, VOCAB)
     assert logits.dtype == np.float32
-    expected = model.embedding.weight[ids] @ model.unembedding.weight + model.unembedding.bias
+    x = model.embedding.weight[ids]
+    fired = np.maximum(x @ model.mlp.hidden.weight + model.mlp.hidden.bias, 0)
+    x = x + (fired @ model.mlp.out.weight + model.mlp.out.bias)
+    expected = x @ model.unembedding.weight + model.unembedding.bias
     np.testing.assert_allclose(logits, expected, rtol=1e-5, atol=1e-7)
+
+
+def test_forward_matches_a_plain_loop_on_a_tiny_float64_model():
+    """On a float64 model with vocab 7 and d_model 3 (12 neurons), forward equals a plain loop over each position, and some neurons fire while others stay silent."""
+    rng = np.random.default_rng(11)
+    model = GPT(Config(vocab_size=7, d_model=3), rng)
+    for layer, name in model.parameters():
+        setattr(layer, name, rng.standard_normal(getattr(layer, name).shape))
+    ids = np.array([[1, 4, 1, 6, 0], [2, 2, 5, 3, 4]])
+    table = model.embedding.weight
+    w1, b1 = model.mlp.hidden.weight, model.mlp.hidden.bias
+    w2, b2 = model.mlp.out.weight, model.mlp.out.bias
+    u, c = model.unembedding.weight, model.unembedding.bias
+    expected = np.zeros((2, 5, 7))
+    fired, silent = 0, 0
+    for b in range(2):
+        for t in range(5):
+            x = table[ids[b, t]]
+            fired_values = np.zeros(12)
+            for j in range(12):
+                pre = sum(x[i] * w1[i, j] for i in range(3)) + b1[j]
+                if pre > 0:
+                    fired += 1
+                    fired_values[j] = pre
+                else:
+                    silent += 1
+            y = [x[i] + sum(fired_values[j] * w2[j, i] for j in range(12)) + b2[i] for i in range(3)]
+            for k in range(7):
+                expected[b, t, k] = sum(y[i] * u[i, k] for i in range(3)) + c[k]
+    assert fired > 0 and silent > 0
+    np.testing.assert_allclose(model.forward(ids), expected, rtol=1e-12, atol=1e-12)
+
+
+def test_mlp_adds_to_the_vector_and_does_not_replace_it():
+    """With the MLP output set to 0 the logits equal the plain embedding-then-unembedding formula, and with the MLP they differ from it."""
+    model = GPT(Config(vocab_size=VOCAB), np.random.default_rng(0))
+    ids = np.array([[1, 4, 86, 0, 7], [3, 3, 50, 12, 9]], dtype=np.uint16)
+    plain = model.embedding.weight[ids] @ model.unembedding.weight + model.unembedding.bias
+    assert not np.allclose(model.forward(ids), plain, rtol=1e-5, atol=1e-7)
+    model.mlp.out.weight[...] = 0
+    model.mlp.out.bias[...] = 0
+    np.testing.assert_allclose(model.forward(ids), plain, rtol=1e-5, atol=1e-7)
+
+
+def test_model_tables_are_made_in_order_embedding_unembedding_then_mlp():
+    """GPT(Config(vocab_size=87)) from default_rng(0) has the same tables as Embedding, Linear and MLP made in that order from one default_rng(0)."""
+    model = GPT(Config(vocab_size=VOCAB), np.random.default_rng(0))
+    rng = np.random.default_rng(0)
+    embedding = Embedding(VOCAB, D, rng)
+    unembedding = Linear(D, VOCAB, rng)
+    mlp = MLP(D, rng)
+    np.testing.assert_array_equal(model.embedding.weight, embedding.weight)
+    np.testing.assert_array_equal(model.unembedding.weight, unembedding.weight)
+    np.testing.assert_array_equal(model.unembedding.bias, unembedding.bias)
+    np.testing.assert_array_equal(model.mlp.hidden.weight, mlp.hidden.weight)
+    np.testing.assert_array_equal(model.mlp.hidden.bias, mlp.hidden.bias)
+    np.testing.assert_array_equal(model.mlp.out.weight, mlp.out.weight)
+    np.testing.assert_array_equal(model.mlp.out.bias, mlp.out.bias)
 
 
 def test_each_position_depends_only_on_its_own_token():

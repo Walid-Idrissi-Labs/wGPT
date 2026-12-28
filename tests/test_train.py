@@ -29,7 +29,7 @@ def pattern_text():
 
 
 def numbers_of(model):
-    """Copies of the three tables of numbers in the model."""
+    """Copies of the seven tables of numbers in the model."""
     return [getattr(layer, name).copy() for layer, name in model.parameters()]
 
 
@@ -193,7 +193,7 @@ def test_evaluate_looks_at_the_first_200_000_tokens_unless_told_otherwise():
 
 
 def test_evaluate_changes_neither_the_model_nor_ids():
-    """After evaluate, the three tables and the text hold the same numbers as before."""
+    """After evaluate, the seven tables and the text hold the same numbers as before."""
     text = np.random.default_rng(15).integers(0, 8, size=1500)
     text_before = text.copy()
     model = make_model()
@@ -338,16 +338,16 @@ def test_memory_gauge_is_0_when_the_pressure_is_2_or_4(monkeypatch):
 
 
 def test_check_memory_passes_with_gauge_51(monkeypatch):
-    """With the usual settings and vocab 87, a gauge of 51 is enough, so check_memory returns None."""
+    """With the usual settings and a Config of vocab 87, a gauge of 51 is enough, so check_memory returns None."""
     monkeypatch.setattr(train, "memory_gauge", lambda: 51)
-    assert train.check_memory(87) is None
+    assert train.check_memory(Config(vocab_size=87)) is None
 
 
 def test_check_memory_refuses_with_gauge_50_and_says_not_started(monkeypatch):
-    """With the usual settings and vocab 87, a gauge of 50 is too low, and the message starts with 'not started'."""
+    """With the usual settings and a Config of vocab 87, a gauge of 50 is too low, and the message starts with 'not started'."""
     monkeypatch.setattr(train, "memory_gauge", lambda: 50)
     with pytest.raises(SystemExit) as info:
-        train.check_memory(87)
+        train.check_memory(Config(vocab_size=87))
     assert isinstance(info.value.code, str)
     assert info.value.code.startswith("not started")
 
@@ -356,16 +356,41 @@ def test_check_memory_refuses_when_the_gauge_is_0(monkeypatch):
     """A gauge of 0 means the machine is short of memory, so a small run is still refused."""
     monkeypatch.setattr(train, "memory_gauge", lambda: 0)
     with pytest.raises(SystemExit) as info:
-        train.check_memory(8)
+        train.check_memory(Config(vocab_size=8))
     assert info.value.code.startswith("not started")
 
 
 def test_check_memory_refuses_a_run_too_big_even_with_gauge_100(monkeypatch):
-    """With BATCH_SIZE 4096 and vocab 87 the run is too big, so it is refused even when the gauge is 100."""
+    """With BATCH_SIZE 4096 and a Config of vocab 87 the run is too big, so it is refused even when the gauge is 100."""
     monkeypatch.setattr(train, "memory_gauge", lambda: 100)
     monkeypatch.setattr(train, "BATCH_SIZE", 4096)
     with pytest.raises(SystemExit) as info:
-        train.check_memory(87)
+        train.check_memory(Config(vocab_size=87))
+    assert info.value.code.startswith("not started")
+
+
+def usual_sizes_with_gauge_100(monkeypatch):
+    """Patch the gauge to 100, BATCH_SIZE to 64 and CONTEXT to 128."""
+    monkeypatch.setattr(train, "memory_gauge", lambda: 100)
+    monkeypatch.setattr(train, "BATCH_SIZE", 64)
+    monkeypatch.setattr(train, "CONTEXT", 128)
+
+
+def test_check_memory_counts_the_mlp_neurons_when_they_are_the_widest(monkeypatch):
+    """With gauge 100 and the usual sizes, d_model 262 (4 x 262 = 1048 neurons) passes, and d_model 263 (1052) is refused with 'not started'."""
+    usual_sizes_with_gauge_100(monkeypatch)
+    assert train.check_memory(Config(vocab_size=8, d_model=262)) is None
+    with pytest.raises(SystemExit) as info:
+        train.check_memory(Config(vocab_size=8, d_model=263))
+    assert info.value.code.startswith("not started")
+
+
+def test_check_memory_counts_the_vocabulary_when_it_is_the_widest(monkeypatch):
+    """With gauge 100 and the usual sizes, vocab 1051 (d_model 64) passes, and vocab 1052 is refused with 'not started'."""
+    usual_sizes_with_gauge_100(monkeypatch)
+    assert train.check_memory(Config(vocab_size=1051, d_model=64)) is None
+    with pytest.raises(SystemExit) as info:
+        train.check_memory(Config(vocab_size=1052, d_model=64))
     assert info.value.code.startswith("not started")
 
 

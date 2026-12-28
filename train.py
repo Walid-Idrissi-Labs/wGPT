@@ -17,11 +17,11 @@ from wgpt.tokenizer import Tokenizer
 
 BATCH_SIZE = 64                             # pieces of text in one step
 CONTEXT = 128                               # tokens in one piece
-LEARNING_RATE = 3.0                         # the size of a step
+LEARNING_RATE = 1.0                         # the size of a step. Since the model has ReLU in it, 3 is too much: the loss goes up and down, and only one neuron in eight still fires
 # after how many steps we look at the model and keep a copy of it: often at first, where it changes fastest. The last one ends the run
 MOMENTS = (0, 1, 2, 3, 6, 10, 18, 32, 56, 100, 178, 316, 562, 1_000, 1_778, 3_162, 5_623, 10_000)
 SEED = 0                                    # the same seed gives the same run
-RUN = "last-token"                          # the name of this run. Its file stays when a later model is trained under another name
+RUN = "mlp"                                 # the name of this run. Its file stays when a later model is trained under another name
 CHECKPOINTS = Path("checkpoints")           # where runs are kept
 MAX_RUN_GB = 0.5                            # a run that would take more memory than this is not started
 
@@ -50,10 +50,11 @@ def memory_gauge():
     return read("kern.memorystatus_level") if read("kern.memorystatus_vm_pressure_level") == 1 else 0      # level 1 is normal
 
 
-def check_memory(vocab_size):
+def check_memory(config):
     """Stops the program before a run that would take too much memory, or when the Mac has too little to hand for it."""
-    # in GB: Python and numpy themselves, plus about a dozen arrays as big as the scores of one pass (a batch, or a run of evaluate)
-    needs = 0.03 + 12 * 4 * max(BATCH_SIZE * CONTEXT, 10_000) * vocab_size / 2**30
+    # in GB: Python and numpy themselves, plus about a dozen arrays as big as the widest one of a pass (a batch, or a run of evaluate): the scores, or the neurons of the MLP
+    widest = max(config.vocab_size, 4 * config.d_model)
+    needs = 0.03 + 12 * 4 * max(BATCH_SIZE * CONTEXT, 10_000) * widest / 2**30
     gauge = memory_gauge()
     if needs > MAX_RUN_GB or gauge - 6 * needs < 50:               # every GB we take lowers the gauge by about 6, and we stay well clear of where macOS starts to swap
         raise SystemExit(f"not started: the run would take {needs:.2f} GB and the memory gauge reads {gauge}")
@@ -87,8 +88,9 @@ if __name__ == "__main__":
     train = np.memmap(DATA / "train.bin", dtype=np.uint16, mode="r")       # read through a memory map, never loaded whole
     valid = np.memmap(DATA / "valid.bin", dtype=np.uint16, mode="r")       # text the model never trains on
     rng = np.random.default_rng(SEED)
-    model = GPT(Config(vocab_size=tokenizer.vocab_size), rng)              # made first, so it starts from the same numbers as the page shows
-    check_memory(tokenizer.vocab_size)
+    config = Config(vocab_size=tokenizer.vocab_size)
+    model = GPT(config, rng)                                               # made first, so it starts from the same numbers as the page shows
+    check_memory(config)
     kept = fit(model, train, valid, rng)
 
     steps, on_train, on_valid, *tables = map(np.array, zip(*kept))         # one array for each thing kept: the steps, the losses, and each table at every moment

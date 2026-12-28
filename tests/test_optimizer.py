@@ -23,19 +23,27 @@ def loss_of(model, criterion, ids, targets):
 
 
 def numbers(model):
-    """Copies of the three arrays the optimizer is meant to move."""
+    """Copies of the seven arrays the optimizer is meant to move."""
     return [getattr(layer, name).copy() for layer, name in model.parameters()]
 
 
-def test_parameters_lists_three_pairs_in_order():
-    """model.parameters() gives exactly (embedding, weight), (unembedding, weight), (unembedding, bias), in that order."""
+def test_parameters_lists_seven_pairs_in_order():
+    """model.parameters() gives exactly seven pairs: embedding weight, MLP hidden weight and bias, MLP out weight and bias, unembedding weight and bias, in that order."""
     model = GPT(Config(vocab_size=87, d_model=16), np.random.default_rng(0))
     pairs = model.parameters()
-    assert len(pairs) == 3
-    (layer_0, name_0), (layer_1, name_1), (layer_2, name_2) = pairs
-    assert layer_0 is model.embedding and name_0 == "weight"
-    assert layer_1 is model.unembedding and name_1 == "weight"
-    assert layer_2 is model.unembedding and name_2 == "bias"
+    assert len(pairs) == 7
+    expected = [
+        (model.embedding, "weight"),
+        (model.mlp.hidden, "weight"),
+        (model.mlp.hidden, "bias"),
+        (model.mlp.out, "weight"),
+        (model.mlp.out, "bias"),
+        (model.unembedding, "weight"),
+        (model.unembedding, "bias"),
+    ]
+    for (layer, name), (want_layer, want_name) in zip(pairs, expected):
+        assert layer is want_layer
+        assert name == want_name
 
 
 def test_step_moves_a_plain_array_in_place():
@@ -51,7 +59,7 @@ def test_step_moves_a_plain_array_in_place():
 
 
 def test_real_model_moves_by_rate_times_gradient_in_place():
-    """After one round with rate 0.5, each of the three float32 arrays is its old value minus 0.5 times its gradient, in the same object."""
+    """After one round with rate 0.5, each of the seven float32 arrays is its old value minus 0.5 times its gradient, in the same object."""
     model = GPT(Config(vocab_size=87, d_model=16), np.random.default_rng(0))
     criterion = CrossEntropyLoss()
     optimizer = SGD(model.parameters(), 0.5)
@@ -73,7 +81,7 @@ def test_real_model_moves_by_rate_times_gradient_in_place():
 
 
 def test_learning_rate_zero_changes_nothing():
-    """With learning rate 0, a step leaves all three arrays exactly as they were."""
+    """With learning rate 0, a step leaves all seven arrays exactly as they were."""
     model = GPT(Config(vocab_size=87, d_model=16), np.random.default_rng(0))
     criterion = CrossEntropyLoss()
     optimizer = SGD(model.parameters(), 0.0)

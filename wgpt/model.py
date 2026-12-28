@@ -6,6 +6,7 @@ import numpy as np
 
 from wgpt.embedding import Embedding
 from wgpt.linear import Linear
+from wgpt.mlp import MLP
 from wgpt.softmax import softmax
 
 
@@ -20,20 +21,23 @@ class GPT:
     def __init__(self, config, rng):
         self.embedding = Embedding(config.vocab_size, config.d_model, rng)      # token id -> vector
         self.unembedding = Linear(config.d_model, config.vocab_size, rng)       # vector -> one score per token
+        self.mlp = MLP(config.d_model, rng)                                     # what is added to each vector before it is scored. Made last, so the two tables above start as they did without it
 
     def forward(self, ids):
         """Token ids (B, T) -> logits (B, T, V): for each token, a score for every token that could come next."""
         x = self.embedding.forward(ids)         # (B, T, C)
+        x = x + self.mlp.forward(x)             # each vector goes on as it is, plus what the MLP has to add to it
         return self.unembedding.forward(x)      # (B, T, V)
 
     def backward(self, grad):
         """The blame on the logits (B, T, V) goes back through the layers, last to first. Each keeps the blame on its own numbers."""
         grad = self.unembedding.backward(grad)  # (B, T, C)
+        grad = grad + self.mlp.backward(grad)   # the add sent each vector two ways, so its blame comes back two ways
         self.embedding.backward(grad)
 
     def parameters(self):
-        """The tables of numbers the model learns, as (layer, name) pairs. The blame on layer.weight is kept in layer.weight_grad."""
-        return [(self.embedding, "weight"), (self.unembedding, "weight"), (self.unembedding, "bias")]
+        """The tables of numbers the model learns, in the order they are used, as (layer, name) pairs. The blame on layer.weight is kept in layer.weight_grad."""
+        return [(self.embedding, "weight")] + self.mlp.parameters() + [(self.unembedding, "weight"), (self.unembedding, "bias")]
 
     def generate(self, ids, count, rng, temperature=1.0):
         """Write on: token ids (T,) -> up to (T + count,), shorter if END is drawn. Every new token is added to the text before the next one is drawn."""

@@ -1,4 +1,4 @@
-"""Tests for the hand-written backward pass: the loss, Linear, Embedding and the whole GPT, checked by formulas and finite differences."""
+"""Tests for the hand-written backward pass: the loss, Linear, Embedding and the whole GPT with its MLP, checked by formulas and finite differences."""
 
 import math
 
@@ -134,31 +134,29 @@ def test_embedding_backward_sums_shares_per_token():
         assert np.all(w[row] == 0)
 
 
-def test_model_backward_matches_finite_differences_on_all_49_numbers():
-    """For a tiny float64 GPT (vocab 7, d_model 3) and a batch with repeated tokens, every one of the 49 stored gradients equals its central difference within 1e-7."""
+def test_model_backward_matches_finite_differences_on_all_136_numbers():
+    """For a tiny float64 GPT (vocab 7, d_model 3) with all seven tables random and a batch with repeated tokens, every one of the 136 stored gradients equals its central difference within 1e-7, with some neurons firing and some silent."""
     rng = np.random.default_rng(6)
     model = GPT(Config(vocab_size=7, d_model=3), rng)
-    model.embedding.weight = rng.standard_normal((7, 3))
-    model.unembedding.weight = rng.standard_normal((3, 7))
-    model.unembedding.bias = rng.standard_normal(7)
+    for layer, name in model.parameters():
+        setattr(layer, name, rng.standard_normal(getattr(layer, name).shape))
     ids = rng.integers(0, 7, size=(2, 5))
     targets = rng.integers(0, 7, size=(2, 5))
 
     def loss():
         return CrossEntropyLoss().forward(model.forward(ids), targets)
 
+    pre = model.embedding.weight[ids] @ model.mlp.hidden.weight + model.mlp.hidden.bias
+    assert (pre > 0).any() and (pre <= 0).any()
+
     _backward(model, ids, targets)
-    pairs = [
-        (model.embedding.weight_grad, model.embedding.weight),
-        (model.unembedding.weight_grad, model.unembedding.weight),
-        (model.unembedding.bias_grad, model.unembedding.bias),
-    ]
-    for stored, param in pairs:
-        np.testing.assert_allclose(stored, central_difference(loss, param), rtol=0, atol=1e-7)
+    for layer, name in model.parameters():
+        stored = getattr(layer, name + "_grad")
+        np.testing.assert_allclose(stored, central_difference(loss, getattr(layer, name)), rtol=0, atol=1e-7)
 
 
 def test_model_backward_overwrites_previous_gradients():
-    """After backward on batch A then batch B, every gradient equals that of a fresh, identically seeded model that only saw batch B."""
+    """After backward on batch A then batch B, each of the seven gradients equals that of a fresh, identically seeded model that only saw batch B."""
     cfg = Config(vocab_size=11, d_model=4)
     rng = np.random.default_rng(7)
     ids_a, targets_a = rng.integers(0, 11, size=(2, 5)), rng.integers(0, 11, size=(2, 5))
@@ -168,36 +166,30 @@ def test_model_backward_overwrites_previous_gradients():
     _backward(model_1, ids_a, targets_a)
     _backward(model_1, ids_b, targets_b)
     _backward(model_2, ids_b, targets_b)
-    for got, want in [
-        (model_1.embedding.weight_grad, model_2.embedding.weight_grad),
-        (model_1.unembedding.weight_grad, model_2.unembedding.weight_grad),
-        (model_1.unembedding.bias_grad, model_2.unembedding.bias_grad),
-    ]:
-        np.testing.assert_allclose(got, want, rtol=1e-10, atol=1e-12)
+    for (layer_1, name), (layer_2, _) in zip(model_1.parameters(), model_2.parameters()):
+        np.testing.assert_allclose(getattr(layer_1, name + "_grad"), getattr(layer_2, name + "_grad"), rtol=1e-10, atol=1e-12)
 
 
 def test_default_float32_model_gradients_have_right_dtype_and_step_lowers_loss():
-    """For the default float32 GPT (vocab 87, seed 0), gradients are float32 with their parameter's shape, and one step of size 1 lowers the loss on the same batch."""
+    """For the default float32 GPT (vocab 87, seed 0), all seven gradients are float32 with their table's shape, and one step of size 1 lowers the loss on the same batch."""
     rng = np.random.default_rng(8)
     model = GPT(Config(vocab_size=87, d_model=16), np.random.default_rng(0))
     ids = rng.integers(0, 87, size=(4, 16))
     targets = rng.integers(0, 87, size=(4, 16))
     loss_before = CrossEntropyLoss().forward(model.forward(ids), targets)
     _backward(model, ids, targets)
-    grads = [model.embedding.weight_grad, model.unembedding.weight_grad, model.unembedding.bias_grad]
-    weights = [model.embedding.weight, model.unembedding.weight, model.unembedding.bias]
-    for grad, weight in zip(grads, weights):
+    for layer, name in model.parameters():
+        grad = getattr(layer, name + "_grad")
         assert grad.dtype == np.float32
-        assert grad.shape == weight.shape
-    model.embedding.weight = weights[0] - grads[0]
-    model.unembedding.weight = weights[1] - grads[1]
-    model.unembedding.bias = weights[2] - grads[2]
+        assert grad.shape == getattr(layer, name).shape
+    for layer, name in model.parameters():
+        setattr(layer, name, getattr(layer, name) - getattr(layer, name + "_grad"))
     loss_after = CrossEntropyLoss().forward(model.forward(ids), targets)
     assert loss_after < loss_before
 
 
 def test_backward_leaves_weights_inputs_and_logits_unchanged():
-    """backward does not change the weights, the bias, ids, targets, logits, or the grad it was given."""
+    """backward does not change the seven tables, ids, targets, logits, or the grad it was given."""
     rng = np.random.default_rng(9)
     model = GPT(Config(vocab_size=13, d_model=5), rng)
     ids = rng.integers(0, 13, size=(2, 6))
@@ -206,15 +198,11 @@ def test_backward_leaves_weights_inputs_and_logits_unchanged():
     criterion = CrossEntropyLoss()
     criterion.forward(logits, targets)
     grad = criterion.backward()
-    before = [a.copy() for a in (
-        model.embedding.weight, model.unembedding.weight, model.unembedding.bias,
-        ids, targets, logits, grad,
-    )]
+    before = [getattr(layer, name).copy() for layer, name in model.parameters()]
+    before += [a.copy() for a in (ids, targets, logits, grad)]
     model.backward(grad)
-    after = (
-        model.embedding.weight, model.unembedding.weight, model.unembedding.bias,
-        ids, targets, logits, grad,
-    )
+    after = [getattr(layer, name) for layer, name in model.parameters()]
+    after += [ids, targets, logits, grad]
     for b, a in zip(before, after):
         np.testing.assert_array_equal(a, b)
 
