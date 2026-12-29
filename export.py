@@ -15,6 +15,7 @@ from train import BATCH_SIZE, CHECKPOINTS, CONTEXT, LEARNING_RATE, MOMENTS, RUN,
 from wgpt.embedding import Embedding
 from wgpt.linear import Linear
 from wgpt.loss import CrossEntropyLoss
+from wgpt.mlp import MLP
 from wgpt.model import GPT, Config
 from wgpt.optimizer import SGD
 from wgpt.softmax import softmax
@@ -27,6 +28,7 @@ EXAMPLE = 24                # how many tokens of the training text the page foll
 WRITING_SEED = 1            # the luck the model writes with at each moment of its training. With this one no moment draws END, so each writes its full length
 COMMON = 36                 # how many of the most common tokens the table of "what follows what" shows. Together they are nearly 99 in 100 of all tokens
 LEVELS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_"    # a chance in that table is written as one of these 64 characters
+STEPS = ((1, 1), (3, 1), (10, 1), (1, 10))  # step sizes and how many steps: the page takes these too and must land where we do. With the MLP a bigger step sends the loss too high to compare
 WATCHED = (", ", "ve", "On", "qu", "Qu")    # five pairs to follow through the run. In the stories the second character nearly always comes after the first. The first ones are common, the last ones rare
 
 
@@ -145,13 +147,14 @@ training = {                                                               # the
 def page_at(moment):
     """Everything the page shows, for the model as it was at one moment of the training run."""
     model = model_at(moment)
-    embedding, unembedding = model.embedding, model.unembedding
+    embedding, mlp, unembedding = model.embedding, model.mlp, model.unembedding
     trained = int(run["steps"][moment])                                    # how many steps of training this model has behind it
 
     # ---- the start of the training text, pushed through the model one part at a time ----
     start = train[:EXAMPLE]                                                    # the example: the first tokens of the training text
     vectors = embedding.forward(start)                                         # (T, C): one row of the table per token
-    logits = unembedding.forward(vectors)                                      # (T, V): for each token, a score per possible next token
+    after = vectors + mlp.forward(vectors)                                     # (T, C): the same vectors once the MLP has added to them
+    logits = unembedding.forward(after)                                        # (T, V): for each token, a score per possible next token
     assert np.allclose(logits, model.forward(start[None])[0], atol=1e-7)       # the same numbers the model gives in one go
     scores = rounded(logits, 6)                                                # the page turns these into probabilities itself, so more digits
 
@@ -165,12 +168,20 @@ def page_at(moment):
     before = loss.forward(model.forward(ids), targets)
     model.backward(loss.backward())
     size = sum(getattr(layer, name).size for layer, name in model.parameters())
+    neuron = int(np.abs(mlp.hidden.bias_grad).argmax())                         # the neuron with the most blame on the example
+
+    # ---- the same model without its MLP: what the neurons add is written into the embedding table, so today it gives the same scores ----
+    flat = copy.deepcopy(model)
+    flat.embedding.weight = flat.embedding.weight + flat.mlp.forward(flat.embedding.weight)
+    flat.mlp.out.weight[...], flat.mlp.out.bias[...] = 0, 0                    # its MLP adds nothing from now on, and loss_after never moves it
+    assert np.allclose(flat.forward(ids), model.forward(ids), atol=1e-5)
 
     # ---- the optimizer: real steps on the example ----
-    def loss_after(rate, steps):
-        """The loss on the example after so many steps of this size, starting from this model."""
-        trial = copy.deepcopy(model)                                       # so that the model itself stays as it is
-        optimizer = SGD(trial.parameters(), rate)
+    def loss_after(rate, steps, start=model):
+        """The loss on the example after so many steps of this size, starting from this model, or from the one without its MLP."""
+        trial = copy.deepcopy(start)                                       # so that the model itself stays as it is
+        tables = trial.parameters()
+        optimizer = SGD(tables if start is model else [tables[0], *tables[-2:]], rate)     # without its MLP, the embedding and the unembedding are all there is to move
         for _ in range(steps):
             loss.forward(trial.forward(ids), targets)
             trial.backward(loss.backward())
@@ -227,10 +238,23 @@ def page_at(moment):
                 ["numbers per token", str(config.d_model)],
                 ["numbers in all", f"{vectors.size:,}"],
             ],
-            "sheets": 1,                                                       # of the "vectors" sheets in the drawing, only the first exists so far
+            "sheets": 2,                                                       # of the "vectors" sheets in the drawing, two exist so far: before the MLP and after it
             "scale": largest(embedding.weight),                                # the same range as the table the vectors come from
             "tokens": start.tolist(),
             "table": rounded(vectors, 6),                                      # (T, C): one row per token of the text, as exact as the table they come from
+            "after": rounded(after, 6),                                        # (T, C): the second sheet, the same rows once the MLP has added to them
+        },
+        "mlp": {
+            "code": link(MLP),
+            "facts": [
+                ["numbers in", str(config.d_model)],
+                ["neurons", str(mlp.hidden.bias.size)],
+                ["numbers out, added to the vector", str(config.d_model)],
+                ["numbers to learn", f"{sum(getattr(layer, name).size for layer, name in mlp.parameters()):,}"],
+            ],
+            "sheets": 1,                                                       # of the MLP blocks in the drawing, only the first exists so far
+            "hidden": {"weight": rounded(mlp.hidden.weight, 6), "bias": rounded(mlp.hidden.bias, 6)},     # (C, 4C) and (4C,): for each neuron, the weights it reads the vector with, and its bias
+            "out": {"weight": rounded(mlp.out.weight, 6), "bias": rounded(mlp.out.bias, 6)},              # (4C, C) and (C,): for each neuron, what it adds to the vector when it fires
         },
         "unembedding": {
             "code": link(Linear),
@@ -302,10 +326,12 @@ def page_at(moment):
                 ["rows of the embedding table with any blame", f"{int(embedding.weight_grad.any(axis=1).sum())} of {config.vocab_size}"],
             ],
             "step": [round(float(before), 4), round(loss_after(1, 1), 4)],       # the loss on the example now, and after one step of size 1
-            # the page works the blame out itself. It must agree on all biases, on the weights of one token and on the row of another
+            # the page works the blame out itself. It must agree on all biases, on the weights of one token, on the row of another, and on the weights into and out of one neuron
             "checks": [["bias", 0, rounded(unembedding.bias_grad, 6)],
                        ["weights", int(targets[0, 1]), rounded(unembedding.weight_grad[:, targets[0, 1]], 6)],
-                       ["rows", int(ids[0, 1]), rounded(embedding.weight_grad[ids[0, 1]], 6)]],
+                       ["rows", int(ids[0, 1]), rounded(embedding.weight_grad[ids[0, 1]], 6)],
+                       ["hidden", neuron, rounded(mlp.hidden.weight_grad[:, neuron], 6)], ["hidden bias", 0, rounded(mlp.hidden.bias_grad, 6)],
+                       ["out", neuron, rounded(mlp.out.weight_grad[neuron], 6)], ["out bias", 0, rounded(mlp.out.bias_grad, 6)]],
         },
         "optimizer": {
             "code": link(SGD),
@@ -316,7 +342,8 @@ def page_at(moment):
             ],
             "least": round(surprise(follows(train[:EXAMPLE + 1], config.vocab_size)), 4),      # the least this model can reach on the example: it sees one token
             # the page takes real steps with a copy of the model. It must land where ours does: the step size, how many steps, the loss after them
-            "checks": [[rate, steps, round(loss_after(rate, steps), 6)] for rate, steps in [(1, 1), (20, 1), (50, 1), (1, 10)]],
+            "checks": [[rate, steps, round(loss_after(rate, steps), 6)] for rate, steps in STEPS],
+            "without": [[rate, steps, round(loss_after(rate, steps, flat), 6)] for rate, steps in STEPS],      # the same steps for the model without its MLP: the page shows the two side by side
         },
         "training": training,
         "next": {

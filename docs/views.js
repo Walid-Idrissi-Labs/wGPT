@@ -26,11 +26,11 @@ const caption = (text) => {
   return p;
 };
 
-// the small grey line under a picture
-const note = (text) => {
+// the small grey line under a picture: words, and maybe links
+const note = (...pieces) => {
   const p = document.createElement("p");
   p.className = "key";
-  p.textContent = text;
+  p.append(...pieces);
   return p;
 };
 
@@ -43,7 +43,7 @@ const block = (className, ...nodes) => {
 };
 
 const SHOWN = { " ": "␣", "\n": "↵" };            // characters you cannot see, drawn as symbols
-const NAMED = { " ": "space", "\n": "new line" };
+const NAMED = { " ": "space", "\n": "new line", '"': "quote mark" };
 
 // The same text-to-ids rule as the Python tokenizer. Touches no DOM, so it can be tested alone.
 const lookups = new WeakMap();                   // one character-to-id map per tokens array
@@ -247,6 +247,13 @@ const cellReadout = (idle = "Point at a cell to read its number.", digits = 3) =
   return { node, show, clear };
 };
 
+// words for those who want to know more, folded away
+const moreAbout = (...notes) => {
+  const node = document.createElement("details");
+  node.className = "numbers";
+  node.append(Object.assign(document.createElement("summary"), { textContent: "More about these pictures" }), ...notes);
+  return node;
+};
 // the folded list of every number in a vector. Again, text stays as it is
 const numberList = (noun = "numbers", digits = 3) => {
   const node = document.createElement("details");
@@ -455,21 +462,67 @@ const exampleIds = () => DATA.ids.sample.slice(0, DATA.text.example).map((pair) 
 
 // which token of the example the visitor last picked, the same in every view. At first it is one that comes back later in the example
 let chosen = typeof DATA === "undefined" ? 0 : Math.max(exampleIds().findIndex((id, t, ids) => ids.lastIndexOf(id) > t), 0);
+let guest = null;                                // a token that is not in the example, while the visitor sends it through the MLP
 const choose = (t) => {
-  if (t === chosen) return;
+  if (t === chosen && guest === null) return;
   chosen = t;
-  relight("probabilities");                      // its block shows the likeliest tokens after the picked one
+  guest = null;
+  relight("probabilities", "mlp");               // their blocks show the likeliest tokens after the picked one, and the neurons it sets off
 };
+// the token whose neurons are on show, and how another one takes its place
+const thinker = () => guest ?? exampleIds()[chosen];
+const invite = (id) => {
+  const t = exampleIds().indexOf(id);
+  if (t >= 0) return choose(id === exampleIds()[chosen] ? chosen : t);
+  if (id === guest) return;
+  guest = id;
+  relight("mlp");
+};
+// the largest number of a table, whatever its sign
+const largest = (rows) => rows.reduce((most, row) => row.reduce((m, v) => Math.max(m, Math.abs(v)), most), 0);
+// The two sheets of vectors that exist so far: the example as it comes from the embedding, and once the MLP has added to it. scale: the number that has the full colour
+const sheet = (nth) => (nth ? { table: DATA.vectors.after, scale: reach() } : DATA.vectors);
 let temperature = 1;                             // where the visitor left the slider of softmax. Everything after softmax follows it
 const probabilities = () => DATA.logits.table.map((scores) => softmax(scores, temperature).chances);      // (T, V), like the scores
 
 // ---- the model at work: it writes on from the example ----
 
-// The model as it is today: the vector of the last token, times the weights, plus the bias. One score per token that could follow.
-const scoresAfter = (ids, model = DATA) => {
-  const vector = model.embedding.table[ids.at(-1)], { weight, bias } = model.unembedding;
-  return bias.map((b, j) => vector.reduce((sum, v, c) => sum + v * weight[c][j], b));
+// The seven tables of a model, by the names they have here. A copy, made once for each model: all its rows are of the kind of array that is fastest to add up.
+const copyRows = (rows) => rows.map((row) => Float64Array.from(row));
+const copyOf = ({ table, hidden, out, weight, bias }) => ({ table: copyRows(table), weight: copyRows(weight), bias: Float64Array.from(bias),
+  ...(hidden && { hidden: { weight: copyRows(hidden.weight), bias: Float64Array.from(hidden.bias) }, out: { weight: copyRows(out.weight), bias: Float64Array.from(out.bias) } }) });
+const madeFast = new Map();
+const tablesOf = ({ trained, embedding, mlp, unembedding }) => {
+  if (!madeFast.has(trained)) madeFast.set(trained, copyOf({ table: embedding.table, ...mlp, ...unembedding }));
+  return madeFast.get(trained);
 };
+// those of the model on show, whichever that is
+const MODEL = typeof DATA === "undefined" ? null : { get table() { return tablesOf(DATA).table; }, get hidden() { return tablesOf(DATA).hidden; }, get out() { return tablesOf(DATA).out; },
+  get weight() { return tablesOf(DATA).weight; }, get bias() { return tablesOf(DATA).bias; } };
+
+// Two loops that nearly all of the work goes through, so they are kept plain. Adds a row of numbers, times something, to a sum.
+const addRow = (sum, times, row) => { for (let i = 0; i < row.length; i++) sum[i] += times * row[i]; };
+// On the way back: the blame that a row of weights passes on, while the blame on those weights themselves, what came in times the blame, is noted.
+const passBack = (row, blamed, came, noted) => {
+  let sum = 0;
+  for (let i = 0; i < row.length; i++) { sum += row[i] * blamed[i]; noted[i] += came * blamed[i]; }
+  return sum;
+};
+
+// One token through the model, like GPT.forward in Python. x: its row of the table. got: what each neuron makes of it, the vector times the weights of the neuron, plus
+// its bias. A neuron that gets more than 0 fires, and adds to the vector. after: the vector then. scores: one per token that could follow.
+// Without an MLP, see folded(), the vector goes on as it is.
+const pass = (id, { table, hidden, out, weight, bias }) => {
+  const x = table[id], got = hidden && hidden.bias.slice(), after = x.slice(), scores = bias.slice();
+  if (hidden) {
+    for (let c = 0; c < x.length; c++) addRow(got, x[c], hidden.weight[c]);
+    for (let j = 0; j < got.length; j++) if (got[j] > 0) addRow(after, got[j], out.weight[j]);
+    addRow(after, 1, out.bias);
+  }
+  for (let c = 0; c < x.length; c++) addRow(scores, after[c], weight[c]);
+  return { x, got, after, scores: Array.from(scores) };
+};
+const scoresAfter = (ids, data = DATA) => pass(ids.at(-1), tablesOf(data)).scores;
 // the token under a point from 0 to 1, when the probabilities lie side by side on a ruler of that length
 const under = (chances, point) => {
   let edge = 0;
@@ -506,70 +559,159 @@ const answer = (t = chosen) => {
 
 // ---- backprop: the blame on every number, worked back from the loss ----
 
-// The model on show: its three tables of numbers to learn.
-const MODEL = typeof DATA === "undefined" ? null
-  : { get table() { return DATA.embedding.table; }, get weight() { return DATA.unembedding.weight; }, get bias() { return DATA.unembedding.bias; } };
+// The example through a model given as its tables: the loss, and for each different token its pass, the chances it leads to, and where in the example it stands.
+// The model sees one token at a time, so a token that stands there five times goes through once.
+const passExample = (model) => {
+  const ids = DATA.logits.tokens, targets = DATA.loss.targets, tokens = new Map();
+  let loss = 0;
+  ids.forEach((id, t) => {
+    if (!tokens.has(id)) { const passed = pass(id, model); tokens.set(id, { ...passed, ...softmax(passed.scores, 1), stands: [] }); }
+    const { moved, total, stands } = tokens.get(id);
+    stands.push(t);
+    loss += (Math.log(total) - moved[targets[t]]) / ids.length;                               // its surprise at the token that really came
+  });
+  return { loss, tokens };
+};
 
-// The same steps as the forward and backward methods in Python, for the whole example at once, on a model given as its three tables.
-// Plain loops: the optimizer runs this at every step it takes.
-const blameOf = ({ table, weight, bias }) => {
-  const ids = DATA.logits.tokens, targets = DATA.loss.targets, T = ids.length, V = bias.length, C = weight.length;
-  const zeros = (rows, cols) => Array.from({ length: rows }, () => new Array(cols).fill(0));
-  const found = { loss: 0, chances: [], scores: [], bias: new Array(V).fill(0), weights: zeros(C, V), rows: zeros(table.length, C) };
-  for (let t = 0; t < T; t++) {
-    const x = table[ids[t]], out = bias.slice(), back = found.rows[ids[t]];
-    for (let c = 0; c < C; c++) for (let j = 0; j < V; j++) out[j] += x[c] * weight[c][j];      // forward: the vector of the token, times the weights, plus the bias
-    const { moved, total, chances } = softmax(out, 1), grad = chances.slice();
-    found.loss += (Math.log(total) - moved[targets[t]]) / T;                                   // its surprise at the token that really came
-    grad[targets[t]] -= 1;                                                                    // the loss: the probability, minus 1 for that token,
-    for (let j = 0; j < V; j++) {
-      const g = grad[j] /= T;                                                                 // shared over the positions
-      found.bias[j] += g;                                                                     // the unembedding: its biases, its weights,
-      for (let c = 0; c < C; c++) {
-        found.weights[c][j] += x[c] * g;
-        back[c] += weight[c][j] * g;                                                          // and what it passes back. The embedding puts that in the row of the token
-      }
+// The same steps as the backward methods in Python, for the whole example at once. What is found has the shape of the model: a blame for each of its numbers.
+const blameOf = (model) => {
+  const { table, hidden, out, weight, bias } = model, T = DATA.logits.tokens.length, C = weight.length;
+  const like = (rows) => rows.map((row) => new Float64Array(row.length)), { loss, tokens } = passExample(model);
+  const found = { loss, chances: [], scores: [], bias: new Float64Array(bias.length), weights: like(weight), rows: like(table) };
+  if (hidden) for (const [name, { weight, bias }] of [["hidden", hidden], ["out", out]]) found[name] = { weight: like(weight), bias: new Float64Array(bias.length) };
+  for (const [id, { x, got, after, chances, stands }] of tokens) {
+    const blamed = new Float64Array(bias.length), onAfter = new Float64Array(C), onNeurons = got && new Float64Array(got.length), back = found.rows[id];
+    for (const t of stands) {
+      const right = DATA.loss.targets[t];
+      found.chances[t] = chances;
+      found.scores[t] = chances.map((p, j) => (p - (j === right ? 1 : 0)) / T);                // the loss: the probability, minus 1 for the token that came, shared over the positions
+      found.scores[t].forEach((g, j) => { blamed[j] += g; });
     }
-    found.chances.push(chances);
-    found.scores.push(grad);
+    addRow(found.bias, 1, blamed);                                                            // the unembedding: its biases, its weights, and what it passes back
+    for (let c = 0; c < C; c++) onAfter[c] = passBack(weight[c], blamed, after[c], found.weights[c]);
+    addRow(back, 1, onAfter);                                                                 // the add sent the vector two ways: straight on, and through the neurons
+    if (!hidden) continue;
+    addRow(found.out.bias, 1, onAfter);
+    got.forEach((v, j) => { if (v > 0) onNeurons[j] = passBack(out.weight[j], onAfter, v, found.out.weight[j]); });      // a silent neuron did nothing, so it gets none
+    addRow(found.hidden.bias, 1, onNeurons);
+    for (let c = 0; c < C; c++) back[c] += passBack(hidden.weight[c], onNeurons, x[c], found.hidden.weight[c]);      // both ways end in the row of the token
   }
   return found;
 };
 // the blame on the model on show, with the strongest blame on a table as `scale`. Kept until the other model comes, see putOnShow
 let worked = null;
-const blame = () => worked ??= ((found) => ({ ...found, scale: Math.max(...[found.weights, found.rows].flat(2).map(Math.abs)) }))(blameOf(MODEL));
+const blame = () => worked ??= ((found) => ({ ...found, scale: Math.max(largest(found.weights), largest(found.rows)) }))(blameOf(MODEL));
 
 // ---- the optimizer: a copy of the model that takes real steps on the example ----
 
 const BLOWN = 1e6;                               // a loss this high will not come down again: the steps were too big
 let stepSize = 1;                                // where the visitor left the slider of the optimizer
-let practice = null;                             // the copy: its tables, how many steps it has taken, the loss after each, and its blame now
-const copyOf = ({ table, weight, bias }) => ({ table: table.map((row) => row.slice()), weight: weight.map((row) => row.slice()), bias: bias.slice() });
+let compared = false;                            // and the switch under it: whether the model without its neurons is shown taking the same steps
+let practice = null;                             // the copy, see learner(). Its twin is one of the model without its neurons
 // One step, like SGD.step in Python: every number minus the step size times its blame.
 const stepOn = (model, found, size) => {
-  model.bias.forEach((_, j) => { model.bias[j] -= size * found.bias[j]; });
-  model.weight.forEach((row, c) => row.forEach((_, j) => { row[j] -= size * found.weights[c][j]; }));
-  model.table.forEach((row, v) => row.forEach((_, c) => { row[c] -= size * found.rows[v][c]; }));
+  const move = (rows, blamed) => rows.forEach((row, r) => addRow(row, -size, blamed[r]));
+  move([model.bias, ...model.weight, ...model.table], [found.bias, ...found.weights, ...found.rows]);
+  if (model.hidden) for (const name of ["hidden", "out"]) move([model[name].bias, ...model[name].weight], [found[name].bias, ...found[name].weight]);
 };
-const startPractice = () => { practice = { model: copyOf(MODEL), taken: 0, now: blame(), path: [blame().loss] }; };
+// The same model with its MLP folded away: what the neurons add to the vector of each token is written straight into the row of that token. So it gives the same
+// scores, and has no neurons to learn with. Kept with the blame on it, like the blame on the model on show.
+let foldedNow = null;
+const folded = () => foldedNow ??= ((model) => ({ model, blame: blameOf(model) }))({ table: passes().map(({ after }) => after), weight: MODEL.weight, bias: MODEL.bias });
+// A copy that learns: its tables, how many steps it has taken, its blame now, and the loss at the start and after each step.
+const learner = (model, found) => ({ model: copyOf(model), taken: 0, now: found, path: [found.loss] });
+const isBlown = ({ now }) => !(now.loss < BLOWN);
+const startPractice = () => { practice = { ...learner(MODEL, blame()), twin: learner(folded().model, folded().blame) }; };
+// One step for both, whether they are compared or not: so they always have the same steps behind them. One that has blown up stands still.
 const practiceStep = () => {
-  stepOn(practice.model, practice.now, stepSize);
-  practice.now = blameOf(practice.model);
-  practice.taken++;
-  practice.path.push(practice.now.loss);
+  for (const one of [practice, practice.twin]) {
+    if (isBlown(one)) continue;
+    stepOn(one.model, one.now, stepSize);
+    one.now = blameOf(one.model);
+    one.taken++;
+    one.path.push(one.now.loss);
+  }
 };
-// The loss on the example after some steps of one size, from the model on show. Kept too: for one model the answer is always the same
+// The loss on the example after some steps of one size, from the model on show, or from the one with its MLP folded away. Kept too: for one model the answer is always the same.
+// trying() works it out in slices, a step at each yield, for a view that does not want to wait for it.
 const lossesAfter = new Map();
-const lossAfter = (size, steps) => {
-  const key = size + " " + steps;
+const trying = function* (size, steps, without = false) {
+  const key = size + " " + steps + " " + without;
   if (!lossesAfter.has(key)) {
-    const model = copyOf(MODEL);
-    let found = blame();
-    for (let n = 0; n < steps; n++) { stepOn(model, found, size); found = blameOf(model); }
-    lossesAfter.set(key, found.loss);
+    const model = copyOf(without ? folded().model : MODEL);
+    let found = without ? folded().blame : blame();
+    for (let n = 1; n <= steps; n++) { stepOn(model, found, size); if (n < steps) { found = blameOf(model); yield; } }
+    lossesAfter.set(key, passExample(model).loss);
   }
   return lossesAfter.get(key);
 };
+const lossAfter = (...asked) => {
+  const work = trying(...asked);
+  let slice;
+  do slice = work.next(); while (!slice.done);
+  return slice.value;
+};
+
+// ---- the neurons: which of them each token sets off, and where they lie ----
+
+// Every token the model knows through the model on show, see pass(). Kept until the other model comes.
+let passed = null;
+const passes = () => passed ??= DATA.tokenizer.tokens.map((_, id) => pass(id, MODEL));
+// What a neuron must get to be at full light: half of the most that any gets. Few come near that.
+const fullLight = () => Math.max(...passes().map(({ got }) => Math.max(...got))) / 2;
+// the tokens that are not rare in the stories. END closes every one of them
+const oftenUsed = () => {
+  const counts = new Map(DATA.text.alphabet);
+  return DATA.tokenizer.tokens.flatMap((ch, id) => (id === 0 || counts.get(ch) > 1000 ? [id] : []));
+};
+// How alike the neurons are that two tokens set off: 1 for the same ones, equally strong, and about 0 for two that have nothing to do with each other.
+const alike = (a, b) => {
+  setOff ??= passes().map(({ got }) => evened(got.map((v) => Math.max(v, 0))));
+  return setOff[a].reduce((sum, v, j) => sum + v * setOff[b][j], 0);
+};
+let setOff = null;                               // what each token sets off, made ready for this. Kept like passes()
+// a row of numbers less their average, and then as long as 1: two such rows, multiplied and added up, say how well they go together
+const evened = (row) => {
+  const mean = row.reduce((sum, v) => sum + v, 0) / row.length, off = row.map((v) => v - mean), size = Math.hypot(...off) || 1;
+  return off.map((v) => v / size);
+};
+
+// Which neuron lies where in the pictures: ACROSS in a row, and as many rows. The neurons of a layer have no order, so here those that fire for the same tokens lie side by side:
+// then a token lights up patches, and alike tokens the same ones. The places are those of the trained model for both models, so on the switch every neuron stays where it is.
+// Found by swapping. Two neurons trade places if both together come to lie among more of their likes, and now and then, ever less often, also if they do not, or it would get stuck.
+// The luck is always the same, so the places are too. It is work for a small machine, so it is done in slices, one at each yield: see lightUp() in scene.js.
+const ACROSS = 16;
+let laid = null;
+const laying = (function* () {
+  const model = tablesOf(MODELS.at(-1) ?? DATA), N = ACROSS * ACROSS;
+  const seen = oftenUsed().map((id) => pass(id, model).got.map((v) => Math.max(v, 0)));
+  // the likeness of every two neurons: how well what they do goes together over those tokens
+  const does = Array.from({ length: N }, (_, j) => evened(Float64Array.from(seen, (got) => got[j])));
+  yield;
+  const likes = does.map((a) => Float64Array.from(does, (b) => { let sum = 0; for (let t = 0; t < a.length; t++) sum += a[t] * b[t]; return sum; }));
+  yield;
+  const round = Array.from({ length: N }, (_, s) => {                           // the places round each place
+    const r = Math.floor(s / ACROSS), c = s % ACROSS, list = [];
+    for (let y = Math.max(0, r - 2); y <= Math.min(ACROSS - 1, r + 2); y++) {
+      for (let x = Math.max(0, c - 2); x <= Math.min(ACROSS - 1, c + 2); x++) {
+        if (y * ACROSS + x !== s && (y - r) ** 2 + (x - c) ** 2 <= 5) list.push(y * ACROSS + x);
+      }
+    }
+    return list;
+  });
+  const lies = Array.from({ length: N }, (_, j) => j), SWAPS = 40000;
+  const among = (j, s, but) => { let sum = 0; const mine = likes[j]; for (const other of round[s]) if (other !== but) sum += mine[lies[other]]; return sum; };
+  let seed = 1;
+  const luck = () => (seed = seed * 48271 % 2147483647) / 2147483647;
+  for (let n = 0; n < SWAPS; n++) {
+    const a = Math.floor(luck() * N), b = Math.floor(luck() * N), one = lies[a], two = lies[b];
+    const gain = among(two, a, b) + among(one, b, a) - among(one, a, b) - among(two, b, a);
+    if (gain > 0 || luck() < Math.exp(gain / (1.5 * (1 - n / SWAPS) ** 2))) { lies[a] = two; lies[b] = one; }
+    if (n % 5000 === 4999) yield;
+  }
+  laid = lies;
+})();
+const places = () => { while (!laid && !laying.next().done); return laid; };
 
 // ---- the training loop: the model at the moments of its training that were kept ----
 
@@ -598,7 +740,7 @@ const about = (root) => (root ** 2 < 0.005 ? "<1%" : "~" + Math.round(root ** 2 
 // What the visitor chose stays: the token, the temperature, the step size.
 const putOnShow = (model) => {
   Object.assign(DATA, model);
-  worked = practice = null;
+  worked = practice = foldedNow = passed = setOff = null;
   moment = ownMoment();
   if (active?.id === "training") replayed = true;       // the switch is a way through the run too
   lossesAfter.clear();
@@ -607,18 +749,22 @@ const putOnShow = (model) => {
 
 // A line through some points in a box: up from 0 to top, and across as far as the points say. Dashed lines mark some heights.
 // A line that climbs out of the box leaves through its top. One point has a ring round it and words beside it.
+// A second line can lie behind it, with a dot in place of the ring, so that both are seen where they meet. Then, if there is one dashed line, a stem from it to
+// each of the two points shows how far that one has jumped.
 const lineChart = (top, marks) => {
   const W = 566, LEFT = 44, TOP = 16, WIDE = W - LEFT - 12, TALL = 132;
   const y = (v) => TOP + (1 - (v <= top ? v : top) / top) * TALL, at = (x, v) => (LEFT + x * WIDE).toFixed(1) + " " + y(v).toFixed(1);
-  const svg = svgNode("svg", { class: "bars curve", viewBox: "0 0 " + W + " " + (TOP + TALL + 24), role: "img", style: "cursor: auto" });     // nothing to point at here
+  const svg = svgNode("svg", { class: "bars curve steps-curve", viewBox: "0 0 " + W + " " + (TOP + TALL + 24), role: "img", style: "cursor: auto" });     // nothing to point at here
   const add = drawOn(svg);
-  for (const v of [0, ...marks]) {
+  const heights = [0, ...marks].map((v) => {
     add("line", { class: v ? "tick-line is-mark" : "tick-line is-zero", x1: LEFT, x2: LEFT + WIDE, y1: y(v), y2: y(v) });
-    add("text", { class: "tick", x: LEFT - 6, y: y(v) }, v ? v.toFixed(2) : "0");
-  }
-  const across = add("g", {}), line = add("path", { class: "line" }), ring = add("circle", { class: "ring", r: 7 }), tag = add("text", { class: "bar-label" });
-  // points: [how far across, from 0 to 1, and how high]. ticks: [how far across, the words under it]. marked: [across, high, the words beside it]
-  const draw = (points, ticks, [far, high, words]) => {
+    return add("text", { class: "tick", x: LEFT - 6, y: y(v) }, v ? v.toFixed(2) : "0");
+  });
+  const across = add("g", {});
+  // the first of the two lies on top, so it is made last
+  const pair = (shape, name, small, large) => [add(shape, { class: name + " is-twin", ...small }), add(shape, { class: name, ...large })].reverse();
+  const lines = pair("path", "line"), jumps = pair("path", "jump"), rings = pair("circle", "ring", { r: 4 }, { r: 7 }), tags = pair("text", "bar-label");
+  const trace = (points) => {
     let d = "", pen = false;                     // pen: the last point was inside the box, so the line is being drawn
     points.forEach(([x, v], i) => {
       const inside = v <= top, [x0, v0] = points[i - 1] || [];
@@ -628,31 +774,64 @@ const lineChart = (top, marks) => {
       else if (pen && edge) d += "L" + edge;
       pen = inside;
     });
-    line.setAttribute("d", d);
+    return d;
+  };
+  // The size of the letters, larger on a phone. To read it makes the browser work out all styles at once, so it is read again only when the chart has got another width: then it is drawn anew
+  let em = 0, last = null;
+  new ResizeObserver(() => { em = 0; if (last && svg.isConnected) draw(...last); }).observe(svg);
+  // ticks: [how far across, from 0 to 1, the words under it]. drawn: one line or two, each with its points, [how far across, how high], the point with the ring, and the words there
+  const draw = (ticks, ...drawn) => {
+    last = [ticks, ...drawn];
+    em ||= parseFloat(getComputedStyle(tags[0]).fontSize);
+    marks.forEach((v, i) => heights[i + 1].setAttribute("y", Math.min(y(v), y(0) - em)));       // in large letters, a number close to the 0 stands a little higher than its line
+    const spots = drawn.map(({ ring }) => at(...ring).split(" ").map(Number));
     across.replaceChildren(...ticks.map(([x, text]) => {
-      const tick = svgNode("text", { class: "tick", x: LEFT + x * WIDE, y: y(0) + 14, style: "text-anchor: " + (x < 1 ? "middle" : "end") });     // the last one ends at the edge
+      const tick = svgNode("text", { class: "tick", x: LEFT + x * WIDE, y: y(0) + em + 3, style: "text-anchor: " + (x < 1 ? "middle" : "end") });     // the last one ends at the edge
       tick.textContent = text;
       return tick;
     }));
-    const [cx, cy] = at(far, high).split(" ").map(Number), over = Math.max(cy - 10, 10);
-    const crossed = marks.some((v) => Math.abs(y(v) - over + 3) < 8);   // over the ring the words would lie on a dashed line, as if they were its value
-    const left = far > (crossed ? 0.85 : 0.6);                          // the words stand on the side where there is room. Under the ring they stay right for longer: the line is on the left there
-    ring.setAttribute("cx", cx);
-    ring.setAttribute("cy", cy);
-    tag.setAttribute("x", cx + (left ? -12 : 12));
-    tag.setAttribute("y", crossed ? cy + 18 : over);
-    tag.style.textAnchor = left ? "end" : "start";
-    tag.textContent = words;
+    let stand;                                   // for the words at each ring: beside what place they stand, how high, and whether on its left
+    if (drawn.length === 1) {
+      const [[cx, cy]] = spots, over = Math.max(cy - 0.9 * em, 0.9 * em);
+      const crossed = marks.some((v) => Math.abs(y(v) - over + 0.3 * em) < 0.7 * em);       // over the ring the words would lie on a dashed line, as if they were its value
+      stand = [[cx, crossed ? cy + 8 + 0.9 * em : over, cx > LEFT + (crossed ? 0.85 : 0.6) * WIDE]];  // on the side where there is room. Under the ring they stay right for longer: the line is on the left there
+    } else {
+      const wide = drawn.map(({ words }) => 12 + 0.61 * em * words.length);
+      if (marks[1]) {
+        // The words of two stand on the first dashed line, each after its ring, or before it where there is no room. Where they would lie on each other
+        // one of them goes up: the one at the ring further on, out of the way of that ring
+        const lefts = spots.map(([cx], n) => cx + wide[n] > W), up = Number(spots[1][0] > spots[0][0]);
+        const [[from, to], [from2, to2]] = spots.map(([cx], n) => (lefts[n] ? [cx - wide[n], cx - 12] : [cx + 12, cx + wide[n]]));
+        const crowded = from < to2 + 8 && from2 < to + 8;
+        stand = lefts.map((left, n) => [spots[n][0], y(marks[0]) - (crowded && n === up ? 1.7 : 0.5) * em, left]);
+      } else {
+        // Where no second dashed line lies low in the box, nothing comes near its foot: they stand there in a row, under their rings, and stop at the ends of the axis
+        const under = Math.min(Math.max(spots[0][0], LEFT + wide[0]), LEFT + WIDE - wide[1]);
+        stand = [true, false].map((left) => [under, y(0) - 0.5 * em, left]);
+      }
+    }
+    svg.classList.toggle("is-compared", drawn.length > 1);
+    drawn.forEach(({ points, words }, n) => {
+      const [cx, cy] = spots[n], [beside, base, left] = stand[n];
+      const from = y(marks[0]), edge = n ? 0 : 7;      // it does not run into the ring
+      jumps[n].setAttribute("d", marks[1] || Math.abs(cy - from) <= edge ? "" : "M" + cx + " " + from + "V" + (cy + Math.sign(from - cy) * edge));
+      lines[n].setAttribute("d", trace(points));
+      rings[n].setAttribute("cx", cx);
+      rings[n].setAttribute("cy", cy);
+      tags[n].setAttribute("x", beside + (left ? -12 : 12));
+      tags[n].setAttribute("y", base);
+      tags[n].style.textAnchor = left ? "end" : "start";
+      tags[n].textContent = words;
+    });
   };
   return { svg, draw };
 };
 
-// Blame as a colour: red below zero, blue above, and dark at zero, so that it stands out where it lands. The square root lets weak blame show.
-const UNLIT = [24, 22, 40];
-const blameColour = (v) => {
-  const t = Math.sqrt(Math.min(1, Math.abs(v) / blame().scale)), end = v < 0 ? NEG : POS;
-  return rgb(UNLIT.map((dark, i) => Math.round(dark + (end[i] - dark) * t)));
-};
+// A number as light in dark glass: red below zero, blue above, and dark at zero, so that blame stands out where it lands. The square root lets small numbers show beside large ones.
+// lightOf gives the colour, and how much light there is of it, from 0 to 1. From `scale` on it is full. inGlass mixes such light with the dark of the glass.
+const lightOf = (v, scale) => [v < 0 ? NEG : POS, Math.sqrt(Math.min(1, Math.abs(v) / scale))];
+const UNLIT = [24, 22, 40], inGlass = (colour, light) => rgb(UNLIT.map((dark, i) => Math.round(dark + (colour[i] - dark) * light)));
+const litColour = (scale) => (v) => inGlass(...lightOf(v, scale));
 
 // What the model wrote, a tile for each letter with as much light as it fits.
 const letterTiles = (count) => {
@@ -750,6 +929,190 @@ const lightTable = (ids, truth) => {
   };
   return { node: block("known-table", ...pictures, grid.svg), grid, show };
 };
+// One lamp: an empty socket, or with light, from 0 to 1, a disc with a bright middle. size: the room it has
+const lampAt = (ctx, x, y, size, colour, light) => {
+  const spot = (r, fill) => { ctx.fillStyle = fill; ctx.beginPath(); ctx.arc(x, y, r * size, 0, 2 * Math.PI); ctx.fill(); };
+  spot(0.1, "rgba(184, 176, 255, 0.28)");
+  if (light <= 0) return;
+  spot(0.46 * (0.45 + 0.55 * light), see(rgb(colour), 0.08 + 0.85 * light));
+  spot(0.24 * (0.45 + 0.55 * light), see(rgb(colour.map((v) => Math.round(v + (255 - v) * 0.7))), 0.85 * light));
+};
+// The neurons of the MLP as lamps in dark glass, each in its place, see places(). For neuron j, lamp(j) gives its colour and how much light it has, from 0 to 1.
+// One without light is only an empty socket. grid is what lies over them, to point at one: neuronAt(r, c) says which.
+const neuronMap = (lamp) => {
+  const CELL = 20, SIZE = ACROSS * CELL, FINE = 2, grid = heatGrid(ACROSS, ACROSS, CELL, CELL, 0);
+  const picture = Object.assign(document.createElement("canvas"), { width: FINE * SIZE, height: FINE * SIZE }), ctx = picture.getContext("2d");
+  ctx.scale(FINE, FINE);
+  places().forEach((j, s) => lampAt(ctx, (s % ACROSS + 0.5) * CELL, (Math.floor(s / ACROSS) + 0.5) * CELL, CELL, ...lamp(j)));
+  return { node: block("neurons", picture, grid.svg), grid, neuronAt: (r, c) => places()[r * ACROSS + c] };
+};
+// How far the colours of the vectors after the MLP reach: as far as those before it, or to twice the usual size of a number. A few are far larger, and would leave the others without colour
+const reach = () => {
+  const all = DATA.vectors.after.flat();
+  return Math.max(DATA.vectors.scale, 2 * Math.sqrt(all.reduce((sum, v) => sum + v * v, 0) / all.length));
+};
+// The MLP as a neural network between the two sheets of vectors, from left to right: the column of one token, pulled out of the sheet that comes in; the wall of neurons, each in its place; what the MLP adds;
+// and the sum, which goes back into the sheet that goes out. The vector itself goes round the wall, to where it is added, as in GPT.forward. The strands come to the wall from behind and leave it at its front:
+// so it is seen at an angle. It is drawn for the width there is, so it must be on the page before the first show().
+const network = (ids, onToken, onNeuron) => {
+  const C = DATA.vectors.table[0].length, colour = litColour(reach()), FINE = devicePixelRatio > 1 ? 2 : 1, STRANDS = 240;
+  const tables = [0, 1].map((nth) => sheet(nth).table), sheets = tables.map((table) => heatGrid(C, ids.length, 8, 8, 0, colour, (r, t) => table[t][r]));
+  let shown = [[], [], [], []];                    // the numbers of the four strips: the vector, what is added, the vector again, the sum
+  const strips = shown.map((_, n) => heatGrid(C, 1, 8, 8, 0, colour, (r) => shown[n][r] ?? 0));
+  const frames = sheets.map((grid, n) => {
+    const over = grid.frame("hover-cell");
+    grid.svg.addEventListener("pointermove", (e) => { const at = grid.cellAt(e); if (at) over(0, at[1], C, 1); else over(); });
+    grid.svg.addEventListener("pointerleave", () => over());
+    grid.svg.addEventListener("click", (e) => { const at = grid.cellAt(e); if (at) onToken(at[1]); });
+    grid.svg.setAttribute("aria-label", "The vectors of the example " + (n ? "after the MLP" : "before the MLP") + ": one column per token, " + C + " numbers in each. Red is negative, dark is zero, blue is positive.");
+    return grid.frame("picked");
+  });
+  for (const { svg } of [...sheets, ...strips]) svg.setAttribute("preserveAspectRatio", "none");
+  strips.forEach(({ svg }) => svg.setAttribute("aria-hidden", "true"));
+
+  const svg = svgNode("svg", { role: "img" }), add = drawOn(svg), ways = ["way", "way is-core"].map((name) => add("path", { class: name }));
+  const wall = add("path", { class: "wall" }), pulled = add("path", { class: "pulled" });
+  const lamp = add("g", { class: "lamp" });         // the lamp of the neuron up close
+  for (const [name, r] of [["ring", 0.72], ["disc", 0.5], ["middle", 0.27]]) lamp.append(svgNode("circle", { class: name, r }));
+  const names = ["is-start", "is-end", "", "is-start"].map((side) => add("text", { class: side })), signs = ["+", "="].map((sign) => add("text", {}, sign)), count = add("text", {});
+  const canvas = () => document.createElement("canvas"), lights = [0, 1].map(() => block("mlp-light", block("", canvas(), canvas()))), rays = canvas(), front = block("mlp-front"), area = block("mlp-wall");
+  const node = block("mlp-stage", ...sheets.map(({ svg }) => svg), block("mlp-lights", ...lights, front), rays, ...strips.map(({ svg }) => svg), svg, area);
+
+  const split = matchMedia("(min-width: 1240px)");          // there the drawing has the whole panel, and its words stand in its corners, see the stylesheet
+  const most = fullLight(), glow = (j) => Math.sqrt(clamp(now.thought.got[j] / most));       // how bright neuron j is, from 0 to 1
+  let g = null, now = null, up = -1;               // the measures of the drawing; the token on its way, see show(); the neuron up close
+  const lampSpot = (s) => { const c = (s % ACROSS + 0.5) / ACROSS, r = (Math.floor(s / ACROSS) + 0.5) / ACROSS; return [g.left + c * g.wide, g.top + g.rise * (1 - c) + r * g.high]; };
+  const rowY = (n) => g.y + (n + 0.45) * g.tall / C;
+  const start = (canvas, fine = 1, x = 0, y = 0) => {      // x, y: where the canvas lies in the drawing
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(fine, 0, 0, fine, -x * fine, -y * fine);
+    ctx.clearRect(0, 0, g.W, g.H);
+    return ctx;
+  };
+  const onWall = (ctx, draw) => { ctx.save(); ctx.transform(g.wide / ACROSS, -g.rise / ACROSS, 0, g.high / ACROSS, g.left, g.top + g.rise); draw(); ctx.restore(); };       // the wall as a square of ACROSS by ACROSS
+  // the strands between a neuron and the numbers on one side of it: all of them, or only the few strongest
+  const strandsOf = (ctx, s, list, x, few, much) => {
+    const [cx, cy] = lampSpot(s), most = largest([list]), left = list.slice();
+    ctx.globalCompositeOperation = "lighter";
+    ctx.lineWidth = 1;
+    for (let k = 0; most && k < few; k++) {
+      let n = k;
+      if (few < list.length) { n = left.reduce((best, v, i) => (Math.abs(v) > Math.abs(left[best]) ? i : best), 0); left[n] = 0; }
+      ctx.strokeStyle = see(rgb(list[n] < 0 ? NEG : POS), much(Math.abs(list[n]) / most));
+      line(ctx, [x, rowY(n)], [cx, cy]);
+    }
+    ctx.globalCompositeOperation = "source-over";
+  };
+  // what each number of the vector does to neuron j, and what neuron j does to each number that goes out
+  const { hidden, out } = MODEL, into = (j) => now.thought.x.map((v, c) => v * hidden.weight[c][j]), outOf = (j) => out.weight[j].map((w) => w * Math.max(now.thought.got[j], 0));
+
+  // The whole network at work: the strands that come in, the glass of the wall over them, the strands that go out, and the lamps. The strands are nearly all of the work, and look soft anyway. So they are drawn
+  // no finer than the page is wide, and only the strongest few of each neuron. The lamps have a finer canvas, just over the wall. And it is done in slices, one for each frame: the light has a way to go
+  // before it gets to them. atOnce: without waiting
+  let slice = 0;
+  const draw = (atOnce) => {
+    cancelAnimationFrame(slice);
+    if (!laid && !atOnce) return slice = requestAnimationFrame(() => { laying.next(); draw(); });
+    const lit = places().map((j, s) => [j, s, glow(j)]).filter(([, , light]) => light > 0), few = Math.max(1, Math.min(4, Math.round(STRANDS / lit.length)));
+    const [strands, lamps] = lights[0].firstChild.children, ctx = start(strands), fine = start(lamps, FINE, g.left, g.top);
+    const half = (listOf, x, from) => () => lit.forEach(([j, s, light], n) => n % 2 === from && strandsOf(ctx, s, listOf(j), x, few, (share) => (0.1 + 0.4 * light) * share));       // every second neuron
+    const steps = [half(into, g.x[0] + g.strip, 0), half(into, g.x[0] + g.strip, 1), () => {
+      ctx.fillStyle = "rgba(13, 12, 30, 0.62)";
+      onWall(ctx, () => ctx.fillRect(0, 0, ACROSS, ACROSS));
+    }, half(outOf, g.x[1], 0), half(outOf, g.x[1], 1), () => onWall(fine, () => places().forEach((j, s) => lampAt(fine, s % ACROSS + 0.5, Math.floor(s / ACROSS) + 0.5, 1, POS, glow(j))))];
+    const step = () => { steps.shift()(); if (steps.length) slice = requestAnimationFrame(step); };
+    if (atOnce) steps.forEach((one) => one()); else slice = requestAnimationFrame(step);
+  };
+  // One neuron up close: its strands from all the numbers, and if it fires its strands to all of them. The others step back
+  const near = (j) => {
+    const s = (up = j) < 0 ? -1 : places().indexOf(j);
+    node.classList.toggle("is-near", s >= 0);
+    if (s < 0) return;
+    const ctx = start(rays), [x, y] = lampSpot(s), light = glow(j);
+    for (const [list, side] of [[into(j), g.x[0] + g.strip], [outOf(j), g.x[1]]]) strandsOf(ctx, s, list, side, C, (share) => 0.1 + 0.8 * share);
+    lamp.setAttribute("transform", "translate(" + x + " " + y + ") scale(" + 1.2 * g.wide / ACROSS + " " + g.high / ACROSS + ")");
+    lamp.style.setProperty("--light", light && 0.35 + 0.65 * light);
+  };
+
+  // measures the drawing for the width there is, and puts everything in its place
+  const fit = () => {
+    const W = node.clientWidth, big = clamp((W - 350) / 670), mix = (small, large) => small + (large - small) * big;
+    if (!W || W === g?.W) return false;
+    const whole = mix(216, 316), wide = mix(112, 206), rise = 0.17 * whole, sheetWide = mix(28, 176), tall = mix(128, 192);      // the wall, and the sheets
+    const strip = mix(6, 10), step = strip + mix(9, 24), gap = mix(6, 24), top = split.matches ? 2 : 24, y = top + (whole - tall) / 2;
+    const x0 = sheetWide + gap, x3 = W - x0 - strip, x1 = x3 - 2 * step, left = Math.round((x0 + strip + x1 - wide) / 2), foot = top + whole + 8;
+    g = { W, H: foot + 5, sheet: sheetWide, top, rise, high: whole - rise, wide, left, y, tall, strip, x: [x0, x1, x1 + step, x3] };
+    const put = (node, x, y, wide, tall) => Object.assign(node.style, { left: x + "px", top: y + "px", width: wide + "px", height: tall + "px" });
+    node.style.height = g.H + "px";
+    node.parentNode.style.setProperty("--sheet", sheetWide + "px");
+    node.parentNode.style.setProperty("--top", y + "px");
+    node.parentNode.style.setProperty("--foot", y + tall + "px");
+    sheets.forEach(({ svg }, n) => put(svg, n ? W - sheetWide : 0, y, sheetWide, tall));
+    strips.forEach(({ svg }, n) => put(svg, g.x[n], y, strip, tall));
+    svg.setAttribute("viewBox", "0 0 " + W + " " + g.H);
+    const a = x0 + strip / 2, b = g.x[2] + strip / 2;
+    for (const way of ways) way.setAttribute("d", "M" + a + " " + (y + tall + 4) + "V" + (foot - 7) + "a7 7 0 0 0 7 7H" + (b - 7) + "a7 7 0 0 0 7 -7V" + (y + tall + 4));
+    wall.setAttribute("d", "M" + left + " " + (top + rise) + "L" + (left + wide) + " " + top + "V" + (top + g.high) + "L" + left + " " + (top + whole) + "Z");
+    const set = (text, x, y) => { text.setAttribute("x", x); text.setAttribute("y", y); };
+    names.forEach((name, n) => set(name, g.x[n] + strip * [0, 1, 0.5, 0][n], y - 11));      // the two words lean away from the token between them
+    signs.forEach((sign, n) => set(sign, g.x[n + 2] - (step - strip) / 2, y + tall / 2));
+    if (split.matches) set(count, left - 6, y - 25); else set(count, 0, top + 10);
+    count.setAttribute("class", split.matches ? "is-end" : "is-start");
+    put(area, left, top + rise, wide, g.high);
+    area.style.transform = "skewY(" + -Math.atan(rise / wide) + "rad)";
+    for (const [strands, lamps] of [[rays], ...lights.map((light) => light.firstChild.children)]) {
+      Object.assign(strands, { width: W, height: Math.ceil(g.H) });
+      if (lamps) { put(lamps, left, top, Math.ceil(wide), Math.ceil(whole)); Object.assign(lamps, { width: Math.ceil(wide) * FINE, height: Math.ceil(whole) * FINE }); }
+    }
+    place();
+    near(up);
+    return true;
+  };
+  new ResizeObserver(() => fit() && draw(true)).observe(node);             // the window has another width now
+  // the column of the token in both sheets, and the lines along which it is pulled out
+  const place = () => {
+    const { t, letter } = now, one = g.sheet / ids.length;
+    frames.forEach((frame) => (t < 0 ? frame() : frame(0, t, C, 1)));
+    pulled.setAttribute("d", t < 0 ? "" : [g.y - 1, g.y + g.tall + 1].map((y) => "M" + (t + 1) * one + " " + y + "H" + g.x[0] + "M" + (g.x[3] + g.strip) + " " + y + "H" + (g.W - (ids.length - t) * one)).join(""));
+    [letter, "added", letter, "new"].forEach((words, n) => { names[n].textContent = words; });
+    names[2].setAttribute("dy", letter.startsWith('"') && g.x[3] - g.x[1] > 40 ? 0 : -14);       // on a small screen, and for a name like END, it stands over the words on its two sides
+  };
+
+  // The light runs from left to right: the picture of the new token comes in behind a front of light, and that of the old one goes. Both stay where they are, only the window over each of them moves
+  let motions = [];
+  const run = (delay) => {
+    const how = { duration: 900, delay, easing: "ease-in-out", fill: "both" }, [fresh, old] = lights;
+    const slide = (node, ...ways) => node.animate(ways.map((x) => ({ transform: "translateX(" + x + ")", visibility: "visible" })), how);
+    motions.forEach((motion) => motion.cancel());
+    motions = [slide(fresh, "-100%", "0"), slide(fresh.firstChild, "100%", "0"), slide(old, "0", "100%"), slide(old.firstChild, "0", "-100%"), front.animate(
+      [{ transform: "translateX(-70%)", opacity: 0 }, { opacity: 1, offset: 0.15 }, { opacity: 1, offset: 0.85 }, { transform: "translateX(calc(" + g.W + "px - 70%))", opacity: 0 }], how)];
+  };
+  // thought: what pass() says about the token. name and letter: how it is called and drawn. t: where it stands in the example, or -1
+  const show = (token, delay) => {
+    now = token;
+    const { x, after, got } = now.thought, fires = got.filter((v) => v > 0).length;
+    shown = [x, after.map((v, c) => v - x[c]), x, after];
+    strips.forEach((strip) => strip.paint());
+    count.textContent = fires + " of " + got.length + " neurons fire";
+    svg.setAttribute("aria-label", "The MLP as a neural network, from left to right: the " + C + " numbers of " + now.name + ", the " + got.length + " neurons, of which " + fires + " fire, the " + C + " numbers the MLP adds, and the new vector.");
+    lights.reverse();
+    lights[0].className = "mlp-light is-lit";
+    lights[1].className = "mlp-light";
+    if (g) place(); else fit();
+    draw(still);
+    if (!still) run(delay);
+  };
+  // which neuron is under the pointer
+  const neuronAt = (e) => {
+    const box = node.getBoundingClientRect(), spot = (v) => Math.max(0, Math.min(ACROSS - 1, Math.floor(v * ACROSS)));
+    const c = (e.clientX - box.left - g.left) / g.wide, r = (e.clientY - box.top - g.top - g.rise * (1 - c)) / g.high;
+    return places()[spot(r) * ACROSS + spot(c)];
+  };
+  area.addEventListener("pointermove", (e) => onNeuron(neuronAt(e)));
+  area.addEventListener("pointerleave", () => onNeuron(-1));
+  area.addEventListener("click", (e) => onNeuron(neuronAt(e), true));
+  return { node, show, near };
+};
 // The run in three acts: [the name, the first moment, what happens]. Until the model beats one that only knows how common each token is, it may not have looked
 // at the last token at all. The last act begins when almost nothing is left to gain: 2 in 100 of all that there was.
 const actsOf = (losses, noIdea, common, floor) => {
@@ -823,7 +1186,7 @@ const CHIP = {
     row.append(...exampleIds().map((id) => tokenTile(DATA.tokenizer.tokens[id], id)));
     return row;
   },
-  vectors: () => chipGrid(DATA.vectors.table, 2, "The vectors of the example: ", "numbers", colourScale(DATA.vectors.scale)),
+  vectors: (nth) => chipGrid(sheet(nth).table, 2, "The vectors of the example" + (nth ? " after the MLP: " : ": "), "numbers", colourScale(sheet(nth).scale)),
   logits: () => chipGrid(DATA.logits.table, 1.5, "The scores for the example: ", "scores", colourScale(DATA.logits.scale)),
   probabilities: () => chipGrid(probabilities(), 1.5, "The probabilities for the example: ", "probabilities", chanceColour),
 };
@@ -850,14 +1213,20 @@ const heading = (text, ...nodes) => {
 // the names of some parts as links, with something between them
 const partLinks = (ids, between = ", ") => ids.flatMap((id, i) => [i ? between : "", partLink(id)]);
 
+// a link to one of the two sheets of vectors
+const sheetLink = (nth) => actionLink("vectors", () => { onSheet = nth; select("vectors"); });
+
 // where a part sits in the flow: what comes in and what goes out, or who makes and who reads it
 const flow = (part, box) => {
+  if (part.id === "mlp") return;                   // its drawing shows what comes in and what goes out, see network()
   if (part.takes && part.gives) {
     const arrow = document.createElement("div");
     arrow.className = "flow-arrow";
     arrow.setAttribute("aria-hidden", "true");
-    box.append(heading("Comes in: ", partLink(part.takes)), CHIP[part.takes](), arrow,
-      heading("Goes out: ", partLink(part.gives)), DATA[part.gives] ? CHIP[part.gives]() : note("Not built yet."));
+    const after = part.id === "unembedding";       // the embedding writes the vectors before the MLP, the unembedding reads those after it
+    const link = (id) => (id === "vectors" ? sheetLink(after ? 1 : 0) : partLink(id));
+    box.append(heading("Comes in: ", link(part.takes), after ? ", after the MLP" : ""), CHIP[part.takes](after), arrow,
+      heading("Goes out: ", link(part.gives)), DATA[part.gives] ? CHIP[part.gives]() : note("Not built yet."));
   } else if (part.id === "next") {
     box.append(heading("Drawn from: ", partLink("probabilities")), heading("Goes back to: ", partLink("text")));
   } else if (part.id === "loss") {
@@ -872,8 +1241,8 @@ const flow = (part, box) => {
     // what one step goes through, on a ring where a light goes round and round
     box.append(caption("One step, and then the next"), block("cycle", heading("", ...partLinks([part.takes, ...part.repeats], " → "))));
   } else if (part.kind === "data") {
-    const maker = PARTS.find((p) => p.gives === part.id);
-    if (maker) box.append(heading("Made by: ", partLink(maker.id)));
+    const [maker, ...adders] = PARTS.filter((p) => p.gives === part.id);
+    if (maker) box.append(heading("Made by: ", partLink(maker.id)), ...adders.map((op) => heading("Added to by: ", partLink(op.id))));
     else if (part.id === "text") box.append(caption("Comes from"), note("Short stories written in simple English, from the TinyStories dataset."));
     const readers = PARTS.filter((p) => p.takes === part.id);
     if (readers.length === 0) return;
@@ -927,9 +1296,11 @@ const barsPerToken = (table, box, { chart, top, one, many, write, about, notes }
   };
 
   box.append(caption("The start of the training text. Pick the token that goes in."), row.node,
-    caption(about), chart.svg, readout.node, caption("The five highest"), five, ...notes.map(note), line, numbers.node);
+    caption(about), chart.svg, readout.node, caption("The five highest"), five, ...notes.map((words) => note(words)), line, numbers.node);
   update();
 };
+
+let onSheet = 0;                                 // which of the two sheets of vectors the visitor looks at
 
 const VIEWS = {
   text(data, box) {
@@ -1073,14 +1444,14 @@ const VIEWS = {
   },
 
   vectors(data, box) {
-    const ids = data.tokens, table = data.table;
-    const T = ids.length, C = table[0].length;
-    const colour = colourScale(data.scale);
+    const ids = data.tokens, T = ids.length, C = data.table[0].length;
+    // the two sheets: the vectors as they come from the embedding, and once the MLP has added to them
+    let table, scale;
+    const turn = (nth) => { onSheet = nth; ({ table, scale } = sheet(nth)); };
+    turn(onSheet);
 
     const row = tokenRow(ids, (t) => pick(t));
-    const grid = heatGrid(C, T, 20, 5, 0, colour, (r, c) => table[c][r]);
-    grid.svg.setAttribute("aria-label", "The vectors of the first " + T + " tokens of the training text: one column per token, " +
-      C + " numbers in each. Red is negative, grey is zero, blue is positive.");
+    const grid = heatGrid(C, T, 20, 5, 0, (v) => colourScale(scale)(v), (r, c) => table[c][r]);
     const pickCol = grid.frame("picked");
     row.node.append(grid.svg);
 
@@ -1102,11 +1473,108 @@ const VIEWS = {
       numbers.fill(table[t]);
     };
 
-    box.append(caption("The start of the training text: " + T + " tokens, one vector each."), row.node,
-      scaleLegend(data.scale), readout.node,
-      note("Each column is one token's row from the embedding table, with its " + C + " numbers running down."),
-      note(comeFrom()), line, numbers.node);
-    pick(chosen);
+    const legend = block("legend"), what = note(""), from = note("");
+    const { node: choice, buttons } = actionRow(...["before the MLP", "after the MLP"].map((words, nth) => [words, () => {
+      turn(nth);
+      grid.paint();
+      if (!still) grid.svg.animate([{ opacity: 0.2 }, { opacity: 1 }], 300);
+      show();
+    }]));
+    const show = () => {
+      buttons.forEach((b, nth) => b.setAttribute("aria-pressed", nth === onSheet));
+      grid.svg.setAttribute("aria-label", "The vectors of the first " + T + " tokens of the training text" + (onSheet ? ", after the MLP" : "") + ": one column per token, " +
+        C + " numbers in each. Red is negative, grey is zero, blue is positive.");
+      legend.replaceChildren(scaleLegend(scale));
+      what.textContent = onSheet ? "The same columns, once the MLP has added to them." : "Each column is one token's row from the embedding table, with its " + C + " numbers running down.";
+      from.textContent = !onSheet ? comeFrom() : DATA.trained ? "It adds more than was there: before it no number is further from 0 than " + largest(data.table).toFixed(2) + ", after it they go as far as " + largest(table).toFixed(2) + ". From " + scale.toFixed(2) + " on they are at full colour."
+        : "Before training it adds next to nothing, so the two pictures look the same.";
+      pick(chosen);
+      readout.clear();
+    };
+    choice.classList.add("is-choice");
+
+    box.append(caption("The start of the training text: " + T + " tokens, one vector each."), choice, row.node, legend, readout.node, what, from, line, numbers.node);
+    show();
+  },
+
+  mlp(data, box) {
+    const ids = exampleIds(), N = data.hidden.bias.length, ALIKE = 0.5;
+    const often = oftenUsed(), row = tokenRow(ids, (t) => { choose(t); update(); }), picker = tokenPicker((id) => go(id));
+    let picked = -1, seen = -1;                      // the neuron the visitor took, and the one up close now: that under the pointer, if there is one. -1 is none
+    let thought, pushes, best;                       // the token on its way, what each neuron does to the score of the likeliest next token, and which token that is
+    const net = network(ids, (t) => { choose(t); update(); }, (j, taken) => {
+      if (taken) return look(picked = j === picked ? -1 : j);        // a second click on it lets go
+      const next = j < 0 ? picked : j;
+      if (next !== seen) look(next, true);
+    });
+
+    const same = note(""), like = block("alike"), about = note(""), share = note("");
+    const list = document.createElement("select");
+    list.setAttribute("aria-label", "Neuron");
+    list.append(...[-1, ...Array(N).keys()].map((j) => Object.assign(document.createElement("option"), { value: j, textContent: j < 0 ? "all " + N : j })));
+    list.addEventListener("change", () => look(picked = Number(list.value)));
+    const small = (v) => (v >= 0.1 ? v.toFixed(2) : Number(v.toPrecision(2)).toLocaleString("en-US", { maximumFractionDigits: 9 }));
+
+    // the words about one neuron, or about all of them
+    const look = (j, passing) => {
+      one.setAttribute("aria-live", passing ? "off" : "polite");       // or every neuron the pointer crosses would be read out
+      seen = j;
+      list.value = j;
+      net.near(j);
+      const name = tokenName(thinker()), firing = thought.got.filter((v) => v > 0).length, together = pushes.reduce((sum, v) => sum + v, 0);
+      const score = " the score of " + tokenName(best) + ", the likeliest next token, by ";
+      if (j < 0) {
+        about.textContent = "Pick one here, or click a light in the wall above, to see all of its strands and what it does.";
+        share.textContent = DATA.trained ? "Together the " + firing + " that fire raise" + score + small(together) + ". The strongest of them alone: " + small(Math.max(...pushes)) + "."
+          : "What they add is next to nothing: this model has had no training.";
+        return;
+      }
+      const got = thought.got[j], sets = often.filter((id) => passes()[id].got[j] > 0).sort((a, b) => passes()[b].got[j] - passes()[a].got[j]), first = sets.slice(0, 4).map(tokenName);
+      about.textContent = "From " + name + " it gets " + (got < 0 ? "−" : "+") + small(Math.abs(got)) + (got > 0 ? ": above 0, so it fires." : ": not above 0, so it stays silent.") +
+        " Of the " + often.length + " most common tokens it fires for " + (sets.length || "none") +
+        (sets.length > 4 ? ", most of all for " : sets.length ? ": " : "") + (first.length > 1 ? first.slice(0, -1).join(", ") + " and " : "") + (first.at(-1) ?? "") + ".";
+      share.textContent = got <= 0 ? "It adds nothing to this vector." : !DATA.trained ? "What it adds is next to nothing: this model has had no training."
+        : "It " + (pushes[j] < 0 ? "lowers" : "raises") + score + small(Math.abs(pushes[j])) + ". All " + firing + " that fire raise it by " + small(together) + " together.";
+    };
+    const update = (delay) => {
+      const id = thinker(), name = tokenName(id), pair = [",", "!"].map((ch) => DATA.tokenizer.tokens.indexOf(ch));
+      const rare = DATA.trained && !often.includes(id), lists = rare ? [] : often.filter((other) => other !== id).map((other) => [other, alike(id, other)]).filter(([, much]) => much >= ALIKE).sort((a, b) => b[1] - a[1]).slice(0, 5);
+      const others = lists.length || rare || alike(...pair) < ALIKE ? lists : pair.map((other) => [other, alike(...pair)]);
+      thought = passes()[id];
+      best = thought.scores.indexOf(Math.max(...thought.scores));
+      pushes = Array.from(thought.got, (v, j) => (v > 0 ? v * MODEL.out.weight[j].reduce((sum, w, c) => sum + w * MODEL.weight[c][best], 0) : 0));
+      row.mark(guest === null ? chosen : -1);
+      picker.value = id;
+      same.textContent = rare ? "The stories hardly ever use " + (id === 1 ? "the unknown token" : name) + ", so training has changed its vector little."
+        : lists.length ? "These light the wall much like " + name + ":"
+        : "No other token lights the wall quite like " + name + "." + (others.length ? " Try " + pair.map(tokenName).join(" and ") + ": those two look almost the same." : "");
+      like.replaceChildren(...others.map(([other, much]) => {
+        const b = actionLink(glyph(other), (e) => go(other, e.detail === 0));
+        b.setAttribute("aria-label", tokenName(other));
+        b.style.setProperty("--fit", much);
+        return b;
+      }));
+      net.show({ thought, name, letter: id > 1 && glyph(id) !== '"' ? '"' + glyph(id) + '"' : name, t: guest === null ? chosen : -1 }, delay);
+      look(seen);
+    };
+    // to a token that need not be in the example. byKey: the button that was pressed is gone then, so the keyboard goes on at the list, which says the same
+    const go = (id, byKey) => { invite(id); update(); if (byKey) picker.focus({ preventScroll: true }); };
+
+    const one = block("mlp-one", heading("Neuron ", list), about, share);
+    net.node.append(heading("Comes in: ", sheetLink(0)), heading("Goes out: ", sheetLink(1)));
+    box.append(
+      block("mlp-net", block("mlp-pick", caption("Pick a token"), row.node, picker), net.node, scaleLegend(reach(), 2, litColour(reach()))),
+      block("mlp-words",
+        note("A blue strand pushes a neuron to fire, a red one holds it back. On the way out, blue adds to a number and red takes from it."),
+        block("mlp-like", same, like), one,
+        moreAbout(
+          note("A strand that comes in is a number of the vector, times one of the " + DATA.vectors.table[0].length + " weights of the neuron. The neuron adds them all up with its bias, and fires if that makes more than 0: the more, the brighter. Only the strongest strands are drawn, and in the block of glass only every fourth number and neuron."),
+          note(DATA.trained ? "The neurons of a layer have no order, so here those that fire for the same tokens lie side by side: a token lights up patches."
+            : "The neurons lie as in the trained model, where those that fire for the same tokens are side by side. Before training there are no patches: which ones fire is chance. And they fire so weakly that their light is turned up here."),
+          note("For one token a table would do just as well: in the part ", partLink("optimizer"), " all " + N + " neurons can be folded into the embedding table, and the model gives the same scores. They are there for what comes next. Once ",
+            partLink("attention"), " brings each vector something of the tokens before it, there will be too many cases for any table.")),
+        verdict("MLP", ids.map((id, t) => [id, DATA.vectors.after[t]]), ([id, want]) => passes()[id].after.every((v, c) => Math.abs(v - want[c]) < 2e-5))));
+    update(500);                                     // the light sets out once the view has come in
   },
 
   unembedding(data, box) {
@@ -1114,7 +1582,7 @@ const VIEWS = {
     const C = weight.length, V = bias.length;
     const colour = colourScale(data.scale);
     const ids = exampleIds();
-    const vectors = DATA.vectors.table, scores = DATA.logits.table;
+    const vectors = sheet(1).table, scores = DATA.logits.table;       // it reads the vectors after the MLP
     // the token with the highest score after the t-th token of the example
     const best = (t) => scores[t].indexOf(Math.max(...scores[t]));
     let scored = 0;                                  // the token being scored
@@ -1145,7 +1613,7 @@ const VIEWS = {
       g.svg.setAttribute("aria-label", label);
       return g;
     };
-    const inputStrip = strip("The numbers of the input vector, as colours.", colourScale(DATA.vectors.scale),
+    const inputStrip = strip("The numbers of the input vector, as colours.", colourScale(reach()),
       (r, c) => vectors[chosen][c]);
     const weightStrip = strip("The weights of the token to score, as colours.", colour,
       (r, c) => weight[c][scored]);
@@ -1175,7 +1643,7 @@ const VIEWS = {
     // every grid and strip says what its number is; the last argument is whether a click picks the token to score
     const wire = (g, read, clickable) => pointAt(g, readout, read, clickable && ((r, c) => { scored = c; update(); }));
     wire(inputStrip, (r, c) => readout.show(vectors[chosen][c],
-      " is number " + (c + 1) + " of " + C + " in the vector of " + input()));
+      " is number " + (c + 1) + " of " + C + " in the vector of " + input() + " after the MLP"));
     wire(weightStrip, (r, c) => readout.show(weight[c][scored],
       " is weight " + (c + 1) + " of " + C + " for " + name(scored)));
     wire(productStrip, (r, c) => readout.show(vectors[chosen][c] * weight[c][scored],
@@ -1199,7 +1667,7 @@ const VIEWS = {
       letter.textContent = glyph(scored);
       letter.style.left = ((scored + 0.5) / V * 100) + "%";
       for (const g of [inputStrip, weightStrip, productStrip, scoreStrip]) g.paint();
-      inputNote.textContent = "The vector of " + input() + ", " + C + " numbers:";
+      inputNote.textContent = "The vector of " + input() + " after the MLP, " + C + " numbers:";
       weightNote.textContent = "times the weights of " + tokenName(scored) + ", number by number:";
       sumNote.textContent = "Added up, plus the bias of " + tokenName(scored) + " (" + signed(bias[scored]) +
         "), they make its score: " + signed(scores[chosen][scored], 4) + ".";
@@ -1214,7 +1682,7 @@ const VIEWS = {
       caption("All " + V + " scores for this input, each under its column."), scoreStrip.svg,
       caption("The biases: one number per token."), biasStrip.svg,
       scaleLegend(data.scale), readout.node,
-      note("The legend is for the weights. The products, the scores and the biases are numbers of another size, so each is coloured on its own scale."),
+      note("The legend is for the weights. The vector, the products, the scores and the biases are each coloured on a scale of their own."),
       note(DATA.trained ? "The weights were random at first, and every bias was zero. Training has changed them all in " + stepsBehind(DATA) +
         ". Tokens that are common in the stories got a high bias, rare ones a low one: a head start, whatever token goes in."
         : "The weights are random and every bias is zero: this model has had no training."),
@@ -1407,7 +1875,7 @@ const VIEWS = {
 
     // the biases and, column for column under them, the weights
     const biases = barChart(V, lowest(bias), roundTop(Math.max(...bias)), small);
-    const grid = heatGrid(C, V, 6, 4, 44, blameColour, (r, c) => weights[r][c]);
+    const colour = litColour(scale), grid = heatGrid(C, V, 6, 4, 44, colour, (r, c) => weights[r][c]);
     const read = cellReadout("Point at a bar or a cell to read its blame.", 5);
     const came = (j) => ids.filter((_, t) => DATA.loss.targets[t] === j).length;
     pointAt(biases, read, (j) => read.show(bias[j], " is the blame on the bias of " + tokenName(j) + ". It came " + (came(j) || "no") + (came(j) === 1 ? " time" : " times")));
@@ -1418,8 +1886,19 @@ const VIEWS = {
     biases.svg.setAttribute("aria-label", "The blame on the " + V + " biases. The strongest is " + write(bias[most]) + " for " + tokenName(most) + ".");
     grid.svg.setAttribute("aria-label", "Heatmap of the blame on the unembedding weights: " + V + " columns, one per token, and " + C + " numbers in each. Red is negative, dark is zero, blue is positive.");
 
+    // the MLP: its neurons, each in its place and lit by the blame that reached it. That is also the blame on its bias
+    const arrived = blame().hidden.bias, N = arrived.length, fired = Array.from(arrived, (_, j) => ids.filter((id) => passes()[id].got[j] > 0).length);
+    const quiet = fired.filter((n) => !n).length, top = arrived.map(Math.abs).indexOf(largest([arrived]));
+    const map = neuronMap((j) => lightOf(arrived[j], scale)), heard = cellReadout("Point at a neuron to read its blame.", 5);
+    map.grid.svg.setAttribute("aria-label", "The blame on the " + N + " neurons of the MLP, as lights. The strongest is " + write(arrived[top]) + " for neuron " + top + ".");
+    pointAt(map.grid, heard, (r, c) => {
+      const j = map.neuronAt(r, c);
+      if (fired[j]) heard.show(arrived[j], " is the blame on neuron " + j + ". It fired for " + fired[j] + " of the " + T + " tokens");
+      else heard.show("0", ": neuron " + j + " stayed silent for all " + T + " tokens, so it gets no blame");
+    });
+
     const used = [...new Set(ids)];
-    const table = heatGrid(V, C, 8, 4, 54, blameColour, (r, c) => rows[r][c]);
+    const table = heatGrid(V, C, 8, 4, 54, colour, (r, c) => rows[r][c]);
     for (const id of used) table.svg.append(svgNode("rect", { class: "used", x: 48, y: id * 4, width: 3, height: 3 }));
     table.svg.setAttribute("aria-label", "Heatmap of the blame on the embedding table: " + V + " rows, one per token. Only " + used.length + " rows are not zero.");
     const told = cellReadout("Point at a cell to read its blame.", 5);
@@ -1443,12 +1922,20 @@ const VIEWS = {
       caption("The blame on its " + V + " scores. Red: raise me and the loss goes down. Blue: lower me."), chart.svg, said.node,
       caption("The unembedding: the blame on its " + V + " biases. All " + T + " charts like the one above, added up."), biases.svg,
       caption("and on its " + (C * V).toLocaleString("en-US") + " weights, each column under the bias of the same token"), grid.svg, read.node,
-      caption("The embedding: the blame on its table, one row per token"), table.svg, scaleLegend(scale, 4, blameColour), told.node,
-      note("The marks on the left are the " + used.length + " different tokens of the example. The other " + (V - used.length) + " rows had no part in the loss, so they get no blame. The legend is for both tables."),
-      note("In the drawing, the blocks of the unembedding and the embedding show this blame instead of their weights. A strand stands for a small patch of the table, and shows the strongest blame in it."),
+      caption("The MLP: the blame that reached its " + N + " neurons"),
+      block("blamed-neurons", map.node, block("", note("Red: fire more and the loss goes down. Blue: fire less."),
+        note("A neuron gets blame only from the tokens that set it off, added up. " + (quiet ? quiet + " of the " + N + " stayed silent for all " + T + ", so " + (quiet === 1 ? "it gets" : "they get") + " none."
+          : "Here every neuron fired for at least one of the " + T + ".")),
+        note("The " + C + " weights it reads the vector with and the " + C + " it writes with get their blame in the same pass."))), heard.node,
+      caption("The embedding: the blame on its table, one row per token"),
+      note("On its way to the scores the vector went straight on and through the neurons. The blame comes back both ways, and is added up in the row of the token."),
+      table.svg, scaleLegend(scale, 4, colour), told.node,
+      note("The marks on the left are the " + used.length + " different tokens of the example. The other " + (V - used.length) + " rows had no part in the loss, so they get no blame. The legend is for both tables and for the neurons."),
       note("Backprop itself moves nothing. One step against all this blame would take the loss on the example from " + before.toFixed(4) + " to " + after.toFixed(4) + ". Taking such steps is the work of the optimizer."),
+      moreAbout(note("In the drawing, the blocks of the unembedding, the MLP and the embedding show this blame instead of what they hold. In the two tables a strand stands for a small patch, and shows the strongest blame in it. In the MLP every fourth neuron is drawn, and a line is the blame on one weight.")),
       verdict("backprop", data.checks, ([what, place, want]) => {
-        const mine = { bias: () => bias, weights: () => weights.map((r) => r[place]), rows: () => rows[place] }[what]();
+        const { hidden, out } = blame(), mine = { bias: () => bias, weights: () => weights.map((r) => r[place]), rows: () => rows[place],
+          hidden: () => hidden.weight.map((r) => r[place]), "hidden bias": () => hidden.bias, out: () => out.weight[place], "out bias": () => out.bias }[what]();
         return mine.length === want.length && mine.every((v, i) => Math.abs(v - want[i]) < 2e-5);
       }));
     update();
@@ -1458,43 +1945,112 @@ const VIEWS = {
     const ids = DATA.logits.tokens, targets = DATA.loss.targets, T = ids.length, V = DATA.tokenizer.tokens.length, MANY = 100, TAKE_MANY = "Take " + MANY + " steps";
     const start = blame().loss, often = blame().bias.indexOf(Math.min(...blame().bias));       // the token whose bias is blamed most: it came more often than the model expected
     if (!practice) startPractice();
-    const blown = () => !(practice.now.loss < BLOWN);
+    const whole = (n) => Math.round(n).toLocaleString("en-US"), stepsOf = ({ taken }) => whole(taken) + (taken === 1 ? " step" : " steps");
+    // a large loss in whole numbers. One that has blown up can have twenty digits: it is only said to be over the limit
+    const write = (loss, digits) => (loss < 100 ? loss.toFixed(digits) : loss < BLOWN ? whole(loss) : "over " + whole(BLOWN));
+
+    // The switch. On, the model without its neurons joins in: its lines come out of those of the model itself, and go back into them when it is turned off again
+    let apart = Number(compared), since = 0;         // how far they have come out, from 0 to 1, and the time of the last frame
+    const twinned = (loss, own) => (apart === 1 || own === undefined ? loss : own ** (1 - apart) * loss ** apart);      // own: what the model itself has at that place
+    // which of the two are on show, 0 for the model and 1 for the one without neurons, and the words at their rings
+    const shown = () => (apart > 0 ? [0, 1] : [0]), named = (loss, n) => (apart > 0 ? ["with neurons: ", "without: "][n] : "") + (loss < BLOWN ? write(loss, 2) : "blown up");
+    const compare = Object.assign(document.createElement("button"), { type: "button", className: "compare", textContent: "Compare with the model without neurons" });
+    compare.setAttribute("role", "switch");
+    compare.setAttribute("aria-checked", compared);
+    const glide = (time) => {
+      if (!compare.isConnected) return;
+      apart = still ? Number(compared) : near(apart, Number(compared), 1 - Math.exp(-Math.max(0, Math.min(time - since, 50)) / 130), 0.02);
+      since = time;
+      drawSizes();
+      drawPaths();
+      if (apart !== Number(compared)) requestAnimationFrame(glide);
+    };
+    compare.addEventListener("click", () => {
+      const resting = apart === Number(compared);
+      compared = !compared;
+      compare.setAttribute("aria-checked", compared);
+      saySizes();
+      sayPaths();
+      since = performance.now();
+      if (resting) glide(since);
+    });
 
     // the step size, and what a first step of that size does to the loss
-    const reading = document.createElement("b"), first = note(""), one = note("");
+    const reading = document.createElement("b"), first = note(""), why = note("");
     const { slider, ends } = powerSlider("Step size", -1, 2, stepSize, ["small steps", "big steps"], (value) => { stepSize = value; sized(); }, () => relight("optimizer"));
     const across = (size) => (Math.log10(size) + 1) / 3;                   // the sizes run from 0.1 to 100, in powers of ten
-    const sizes = Array.from({ length: 25 }, (_, i) => 10 ** (i / 8 - 1));
+    // For the model and for the one without neurons: the losses found so far, one for each size, and the size from which on a first step does harm
+    const sizes = Array.from({ length: 25 }, (_, i) => 10 ** (i / 8 - 1)), tried = [[], []], harm = [];
     const curve = lineChart(Math.ceil(1.75 * start), [start]);
-    const sized = () => {
-      const after = lossAfter(stepSize, 1), now = practice.model.bias[often], blamed = practice.now.bias[often];
-      const losses = sizes.map((size) => lossAfter(size, 1)), best = sizes[losses.indexOf(Math.min(...losses))];
-      reading.textContent = stepSize;
-      slider.setAttribute("aria-valuetext", stepSize);
-      curve.draw(sizes.map((size, i) => [across(size), losses[i]]), [0.1, 1, 10, 100].map((size) => [across(size), String(size)]), [across(stepSize), after, after.toFixed(2)]);
-      curve.svg.setAttribute("aria-label", "The loss after a first step, by the size of the step, from 0.1 to 100. It is lowest near size " + Number(best.toPrecision(2)) + ". At size " +
-        stepSize + " it is " + after.toFixed(2) + "; before the step it was " + start.toFixed(2) + ".");
-      first.textContent = "A first step of size " + stepSize + " takes the loss from " + start.toFixed(4) + " to " + after.toFixed(4) + "." +
-        (after > start ? " That is worse than before: the step was too big." : "");
-      one.textContent = blown() ? "" : "Every number moves by the step size times its blame, the other way. Take the bias of " + tokenName(often) + ": its blame is now " +
-        signed(blamed, 4) + ", so a step of size " + stepSize + " moves it from " + signed(now, 4) + " to " + signed(now - stepSize * blamed, 4) + ".";
+    // These sizes lie far apart. Between two of them the line is a curve that leads on smoothly from those before to those after, in powers of ten like the sizes themselves:
+    // it comes within a hair of the losses there
+    const bent = (losses) => losses.map(Math.log).flatMap((b, i, all) => (i + 1 === all.length ? [b] : [0, 0.25, 0.5, 0.75].map((t) => {
+      const a = all[i - 1] ?? b, c = all[i + 1], d = all[i + 2] ?? c;
+      return b + t * (c - a + t * (2 * a - 5 * b + 4 * c - d + t * (3 * (b - c) + d - a))) / 2;
+    }))).map((v, i) => [i / (4 * (sizes.length - 1)), Math.exp(v)]);
+    const jump = (n) => lossAfter(stepSize, 1, n > 0);                      // where a first step of the chosen size takes the loss, for either of the two
+    const drawSizes = () => curve.draw([0.1, 1, 10, 100].map((size) => [across(size), String(size)]), ...shown().map((n) => ({
+      points: bent(n ? tried[1].map((loss, i) => twinned(loss, tried[0][i])) : tried[0]), ring: [across(stepSize), n ? twinned(jump(1), jump(0)) : jump(0)], words: named(jump(n), n) })));
+    // the copies at work: their loss step by step
+    const path = lineChart(Math.ceil(1.25 * start), [start, data.least]), status = note("");
+    const drawPaths = () => {
+      const both = shown().map((n) => (n ? practice.twin : practice)), wide = Math.max(20, ...both.map(({ taken }) => taken));
+      path.draw([[0, "0"], [1, whole(wide) + " steps"]], ...both.map((one, n) => {
+        const losses = n ? one.path.map((loss, i) => twinned(loss, practice.path[i])) : one.path;
+        return { points: losses.map((loss, i) => [i / wide, loss]), ring: [one.taken / wide, losses.at(-1)], words: named(one.now.loss, n) };
+      }));
     };
 
-    // the copy at work: its loss step by step, and what it expects after the picked token
-    const path = lineChart(Math.ceil(1.1 * start), [start, data.least]), status = note(""), expects = note("");
-    const row = tokenRow(ids, (t) => { choose(t); show(); });
+    // the words under the first chart
+    const saySizes = () => {
+      const now = practice.model.bias[often], blamed = practice.now.bias[often];
+      first.textContent = "A first step of size " + stepSize + " takes the loss from " + start.toFixed(4) + " to " + write(jump(0), 4) +
+        (compared ? ", and without neurons to " + write(jump(1), 4) + "." : "." + (jump(0) > start ? " That is worse than before: the step was too big." : ""));
+      // the words that go when the copy has blown up leave their room behind, or the buttons under them would move away from the pointer
+      if (compared || !isBlown(practice)) why.style.minHeight = ""; else why.style.minHeight ||= why.offsetHeight + "px";
+      why.textContent = compared ? (!harm[0] || !harm[1] ? "Both start from the same scores." : "With neurons a first step does harm from size " + harm[0] + " on, without them " +
+          (DATA.trained ? "only from " + harm[1] + " on, though both start from the same scores. A step moves all tables at once, and each multiplies what the one before it gives: with neurons there are four in a row, without them two, so a step that is too big grows much more on its way."
+            : "from " + harm[1] + " on. That is almost the same, because before any training the neurons add next to nothing. But they learn with every step."))
+        : "Every number moves by the step size times its blame, the other way." + (isBlown(practice) ? "" : " Take the bias of " + tokenName(often) + ": its blame is now " +
+          signed(blamed, 4) + ", so a step of size " + stepSize + " moves it from " + signed(now, 4) + " to " + signed(now - stepSize * blamed, 4) + ".");
+      const lowest = (n) => {
+        const [far] = bent(tried[n]).reduce((low, point) => (point[1] < low[1] ? point : low));
+        return " is lowest near size " + Number((10 ** (3 * far - 1)).toPrecision(2)) + ", and at size " + stepSize + " it is " + write(jump(n), 2) + ".";
+      };
+      curve.svg.setAttribute("aria-label", "The loss after a first step, by the size of the step, from 0.1 to 100. Before the step it was " + start.toFixed(2) + "." +
+        (tried[1].length < sizes.length ? "" : " It" + lowest(0) + (compared ? " Without neurons it" + lowest(1) : "")));
+    };
+    // and under the second: what has become of the copy, and of the one without neurons
+    const sayPaths = () => {
+      const { twin } = practice, fate = (one) => (isBlown(one) ? "has blown up to " + write(one.now.loss) : "is " + write(one.now.loss, 4)), TOO_BIG = ": the steps were too big.";
+      let words = "After " + stepsOf(practice) + " the loss " + fate(practice);
+      if (!practice.taken) words = "No step taken yet. The loss on these " + T + " tokens is " + start.toFixed(4) + (compared ? " for both." : ".");
+      else if (compared && !isBlown(practice) && !isBlown(twin)) words += ", and without neurons " + write(twin.now.loss, 4) + ".";
+      else {
+        words += isBlown(practice) ? TOO_BIG : ".";
+        if (compared) words += " Without neurons it " + (stuck() ? "took " + stepsOf(twin) + "." : fate(twin) + " after " + stepsOf(twin) + (isBlown(twin) ? TOO_BIG : "."));
+        else if (practice.now.loss - data.least < 0.005) words += " That is as low as this model can get on these tokens.";
+        if (stuck()) words += " Start over with a smaller size.";
+      }
+      // there the two part for good, on both models. One that has learned already may bear such steps, so it starts over
+      if (compared && !left && !isBlown(practice)) words += (practice.taken ? " Start over and try" : " Try") + " size 4 and " + MANY + " steps.";
+      status.textContent = words;
+      path.svg.setAttribute("aria-label", "The loss of the copy after each step. " + words);
+    };
+    const sized = () => {
+      reading.textContent = stepSize;
+      slider.setAttribute("aria-valuetext", stepSize);
+      drawSizes();
+      saySizes();
+    };
+
+    // what the copy expects after the picked token
+    const expects = note(""), row = tokenRow(ids, (t) => { choose(t); expect(); });
     const chart = chanceChart(V, 1 / V), readout = cellReadout("Point at a bar to read its probability.");
     pointAt(chart, readout, (j) => readout.show(percent(practice.now.chances[chosen][j]), " is what the copy gives " + tokenName(j) + " after " + tokenName(ids[chosen])));
-    const show = () => {
-      const { taken, now } = practice, wide = Math.max(20, taken), steps = taken.toLocaleString("en-US") + (taken === 1 ? " step" : " steps");
-      const chances = now.chances[chosen], token = targets[chosen], name = tokenName(ids[chosen]);
+    const expect = () => {
+      const chances = practice.now.chances[chosen], token = targets[chosen], name = tokenName(ids[chosen]);
       const kinds = new Set(targets.filter((_, t) => ids[t] === ids[chosen])).size;            // how many different tokens follow the picked one in the example
-      const high = Math.round(now.loss).toLocaleString("en-US");                              // a loss that has blown up, in whole numbers
-      path.draw(practice.path.map((loss, n) => [n / wide, loss]), [[0, "0"], [1, wide.toLocaleString("en-US") + " steps"]], [taken / wide, now.loss, blown() ? high : now.loss.toFixed(2)]);
-      path.svg.setAttribute("aria-label", "The loss of the copy after each step. " + (blown() ? "It has blown up to " + high + "." : "After " + steps + " it is " + now.loss.toFixed(2) + "."));
-      status.textContent = blown() ? "After " + steps + " the loss has blown up to " + high + ": the steps were too big. Start over with a smaller size."
-        : (taken ? "After " + steps + " the loss is " : "No step taken yet. The loss on these " + T + " tokens is ") + now.loss.toFixed(4) + "." +
-          (now.loss - data.least < 0.005 ? " That is as low as this model can get on these tokens." : "");
       row.mark(chosen);
       chart.draw(chances, roundTop(Math.max(...chances)), token);
       chart.label(token, glyph(token));
@@ -1502,29 +2058,38 @@ const VIEWS = {
       expects.textContent = "After " + name + " (token " + (chosen + 1) + " of " + T + ") really came " + tokenName(token) + ". The copy now gives it " + percent(chances[token]) + "." +
         (kinds > 1 ? " In these " + T + " tokens, " + kinds + " different tokens follow " + name + ". The model sees only " + name + ", so the best it can do is share its bets among them." : "");
       readout.clear();
-      sized();
     };
+    // what changes with a step. Of the words under the first chart, only those on how a number moves do
+    const grow = () => { if (!compared) saySizes(); drawPaths(); sayPaths(); }, show = () => { grow(); expect(); };
 
-    let left = 0;                                    // how many steps are still to come in one go
+    let left = 0, had = 0;                           // how many steps are still to come in one go, and how many the copy had taken before
+    const stuck = () => isBlown(practice) && (!compared || isBlown(practice.twin));      // no one on show can take another step
     const run = () => {
-      if (left > 0 && row.node.isConnected && !blown()) {      // the visitor may have gone to another part
-        for (let n = still ? left : 2; n > 0 && left > 0 && !blown(); n--, left--) practiceStep();
-        show();
-        setTimeout(run, 30);
+      if (!row.node.isConnected) return;             // the visitor has gone to another part
+      const t0 = performance.now();
+      if (left > 0 && !stuck()) {
+        // Two at a time, so that the lines can be seen to grow, or only one where that takes long. The bars glide to their places, so it is enough to move them now and then
+        for (let n = 0; left > 0 && !stuck() && (still || n < 2) && performance.now() - t0 < 4; n++, left--) practiceStep();
+        if (!still && left % 10 < 2) show();
+        else if (!still) grow();
+        setTimeout(run, still ? 0 : 30 - (performance.now() - t0));
       } else {
         left = 0;
         many.textContent = TAKE_MANY;
-        if (row.node.isConnected && practice.taken) sendBlame();       // the drawing follows once the steps are taken. None are, after Start over
+        show();
+        if (practice.taken > had) sendBlame();       // the drawing follows once the steps are taken. None are, after Start over
       }
     };
     const { node: buttons, buttons: [, many] } = actionRow(["Take a step", () => {
-      if (left > 0 || blown()) return;
+      if (left > 0 || stuck()) return;
+      had = practice.taken;
       practiceStep();
       show();
-      sendBlame();
+      if (practice.taken > had) sendBlame();         // the drawing shows the copy with its neurons. It stands still once that one has blown up
     }], [TAKE_MANY, () => {
       if (left > 0) { left = 0; return; }            // the button says Stop while the steps are taken
-      if (blown()) return;
+      if (stuck()) return;
+      had = practice.taken;
       left = MANY;
       many.textContent = "Stop";
       run();
@@ -1535,18 +2100,50 @@ const VIEWS = {
       relight(...LEARNED);
     }]);
     const byHeart = note("This is learning " + T + " tokens by heart, which is not learning English. For that, every step must see fresh text" +
-      (DATA.trained ? ", as each of the " + stepsBehind(DATA) + " behind this model did" : "") + ". That is the work of the ");
-    byHeart.append(partLink("training"), ".");
+      (DATA.trained ? ", as each of the " + stepsBehind(DATA) + " behind this model did" : "") + ". That is the work of the ", partLink("training"), ".");
+    const more = moreAbout(
+      note("Without neurons: what they add to each token is written into its row of the embedding table, and then they are taken out. So the scores stay the same."),
+      note("The dashed lines are the loss before the first of these steps, and " + data.least.toFixed(2) + ", the least this model can reach on these " + T + " tokens."),
+      note("The other parts of the page show the model itself, not this copy. In the drawing, the blocks of the unembedding, the MLP and the embedding show the copy while the optimizer is chosen, and its own block shows the step size."));
 
-    box.append(heading("Step size: ", reading), slider, ends,
-      caption("The first step, by its size"), curve.svg, first, one,
+    box.append(heading("Step size: ", reading), slider, ends, compare,
+      caption("The loss after one step, by the size of the step"), curve.svg, first, why,
       caption("Real steps, on a copy of the model"), buttons, path.svg, status,
       caption("Pick a token: what the copy expects after it now. The light bar is the token that really came."), row.node, chart.svg, readout.node, expects,
-      note("The dashed lines are the loss before the first of these steps, and " + data.least.toFixed(2) + ", the least this model can reach on these " + T + " tokens."),
-      byHeart,
-      note("The other parts of the page show the model itself, not this copy. In the drawing, the blocks of the unembedding and the embedding show the copy while the optimizer is chosen, and its own block shows the step size."),
-      verdict("optimizer", data.checks, ([size, steps, want]) => Math.abs(lossAfter(size, steps) - want) < 5e-4));
+      byHeart, more);
+
+    // What has to be tried out for this view: the two lines, from which size on a first step does harm, and Python's test cases. A little of it is done in each frame, so that nothing has
+    // to wait for it: the lines grow as it goes on, and the words come once all of it is known
+    const cases = [...data.checks, ...data.without.map((one) => [...one, true])], agrees = ([size, steps, want, without]) => Math.abs(lossAfter(size, steps, without) - want) < 5e-4;
+    const work = (function* () {
+      for (const size of sizes) for (const n of [0, 1]) { tried[n].push(yield* trying(size, 1, n > 0)); yield; }
+      for (const n of [0, 1]) {
+        const i = tried[n].findIndex((loss) => loss > start);
+        if (i < 1) continue;
+        let [low, high] = [sizes[i - 1], sizes[i]];     // it lies between these two, and they close in on it
+        for (let halved = 0; halved < 10; halved++) {
+          const middle = Math.sqrt(low * high);
+          if ((yield* trying(middle, 1, n > 0)) > start) high = middle; else low = middle;
+          yield;
+        }
+        const digit = 10 ** (Math.floor(Math.log10(high)) - 1);
+        harm[n] = Number((Math.ceil(high / digit) * digit).toPrecision(2));      // rounded up to two digits
+      }
+      for (const [size, steps, , without] of cases) { yield* trying(size, steps, without); yield; }
+    })();
+    const workOn = () => {
+      if (!compare.isConnected) return;              // the visitor has gone to another part, or the other model has come
+      const t0 = performance.now();
+      let slice;
+      do slice = work.next(); while (!slice.done && performance.now() - t0 < 6);
+      if (!still || slice.done) drawSizes();
+      if (!slice.done) return requestAnimationFrame(workOn);
+      saySizes();
+      box.append(verdict("optimizer", cases, agrees));
+    };
+    sized();
     show();
+    requestAnimationFrame(workOn);
   },
 
   training(data, box) {
@@ -1598,9 +2195,10 @@ const VIEWS = {
     const slider = Object.assign(document.createElement("input"), { type: "range", min: 0, max: end, step: 1 });
     slider.setAttribute("aria-label", "Moment of the training");
     const loss = runChart(104, floor, noIdea, [onTraining, onUnseen], levels, (v) => v.toFixed(2)), [unseen, seen] = [reading(), reading()];
-    loss.svg.setAttribute("aria-label", "The loss on unseen text falls from " + onUnseen[0].toFixed(2) + " to " + onUnseen[end].toFixed(2) + ", fast at first and then more and more slowly.");
+    loss.svg.setAttribute("aria-label", "The loss on unseen text falls from " + onUnseen[0].toFixed(2) + " to " + onUnseen[end].toFixed(2) + ", four fifths of the way within the first " +
+      stepsIn(steps[onUnseen.findIndex((v) => onUnseen[0] - v >= 0.8 * (onUnseen[0] - onUnseen[end]))]) + ".");
     const pairs = runChart(60, 0, 1, data.pairs.map((pair) => pair[4]), [["", 1], ["", 0]], (v) => v * 100 + "%", data.pairs.map(([a, b]) => glyph(a) + glyph(b)));
-    pairs.svg.setAttribute("aria-label", "The chance of the second token after the first, for five pairs. It first reaches a half at step: " +
+    pairs.svg.setAttribute("aria-label", "The chance of the second token after the first, for five pairs. The step by which it has passed a half: " +
       data.pairs.map(([a, b, , , sure]) => tokenName(a) + " then " + tokenName(b) + ", " + (steps[sure.findIndex((v) => v >= 0.5)]?.toLocaleString("en-US") ?? "never")).join("; ") + ".");
     const ticks = block("run-ticks", ...steps.flatMap((n, i) => {
       if (!/^(0|10*)$/.test(n)) return [];           // only 0, 1, 10, 100 and so on
@@ -1684,13 +2282,10 @@ const VIEWS = {
     }
 
     const gap = Math.max(...onUnseen.map((v, i) => Math.abs(v - onTraining[i]))), [often, rare] = [data.pairs[0], data.pairs.at(-1)], counts = new Map(DATA.text.alphabet);
-    const linked = (words, id) => { const p = note(words); p.append(partLink(id), "."); return p; };
-    const more = document.createElement("details");
-    more.className = "numbers";
-    more.append(Object.assign(document.createElement("summary"), { textContent: "More about these pictures" }),
+    const more = moreAbout(
       note("The table holds the " + N + " most common tokens, the most common first. Of 100 tokens in the stories, almost " + Math.ceil(100 * ids.reduce((sum, id) => sum + (counts.get(DATA.tokenizer.tokens[id]) ?? 0), 0) / data.tokens) +
         " are one of these. A letter on the left lights up as its row comes close to that of the stories."),
-      linked("Each letter it writes is drawn from the row of the one before it. The luck is the same at every moment, so only the model differs. How a letter is drawn is shown in ", "next"),
+      note("Each letter it writes is drawn from the row of the one before it. The luck is the same at every moment, so only the model differs. How a letter is drawn is shown in ", partLink("next"), "."),
       note("The loss says how surprised the model is by the token that really comes next. Unseen text is other stories: the model never trains on them. The wide line behind is the loss on the text it does train on. The two are never more than " + gap.toFixed(4) + " apart, so the model is not learning the stories by heart."),
       note("In the drawing, each of the " + steps.length + " moments is a stair, as high as the loss still is above the lowest this model can reach. The light stands on the one you see here."));
     box.append(block("run-head", head, ...(still ? [] : [buttons])), read,                    // without motion there is nothing to watch: the slider does it all
@@ -1699,8 +2294,8 @@ const VIEWS = {
       caption("All it knows: what follows what"), note("Down: the last token. Across: the next one."), knows, film,
       note("In the stories, the second of each pair comes after the first at least " + Math.floor(100 * Math.min(...data.pairs.map((pair) => pair[3]))) + " times in 100. But " + tokenName(often[0]) + " is there " + inWords(often[2]) +
         " times and " + tokenName(rare[0]) + " only " + inWords(rare[2]) + " times: the rarer a token, the later the model learns what follows it."),
-      linked("After " + stepsIn(steps[end]) + " it still does not write English. More steps would hardly help: the loss is at " + onUnseen[end].toFixed(4) +
-        ", and a model that sees only the last token cannot get below " + floor.toFixed(4) + ". It has to look further back. That will be the work of ", "attention"), more);
+      note("After " + stepsIn(steps[end]) + " it still does not write English. More steps would hardly help: the loss is at " + onUnseen[end].toFixed(4) +
+        ", and a model that sees only the last token cannot get below " + floor.toFixed(4) + ". It has to look further back. That will be the work of ", partLink("attention"), "."), more);
     pick(Math.max(ids.indexOf(exampleIds()[chosen]), 0));
     show();
   },
@@ -1778,7 +2373,7 @@ const VIEWS = {
       note("The wider a piece, the more often the point falls on it. A lower temperature makes the widest piece wider still. Always taking that piece would send this model round in circles: it only sees the last token, so the same token would always be followed by the same one."),
       note("Drawing END stops the writing: END closes every story in the training text. " + (DATA.trained ? "After " + stepsBehind(DATA) + " of training, the model draws it almost only where a sentence ends."
         : "This model has had no training, so it writes noise and stops by chance.")),
-      ...(DATA.trained ? [note("From one letter to the next, what it writes looks like English. But only a few short words come out, by luck: the model sees only the last token, so it does not know how the word began.")] : []),
+      ...(DATA.trained && temperature >= 0.5 ? [note("From one letter to the next, what it writes looks like English. But only a few short words come out, by luck: the model sees only the last token, so it does not know how the word began.")] : []),
       verdict("model", data.checks, ([points, want]) => {
         const ids = exampleIds();
         for (const point of points) {

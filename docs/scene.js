@@ -145,7 +145,8 @@ for (const branch of branches) {               // each gets a light of its own. 
 }
 
 // Makes a box of a built part a block of glass: what the part holds goes inside, and the edges of the glass over it.
-// A part can stand as a row of boxes; nth says which one this is, counted from the front. Glass that is not cut as a box brings its own edges.
+// A part can stand as a row of boxes, counted from the front, or several times on the line, counted from the left: nth says which one this is.
+// Glass that is not cut as a box brings its own edges.
 const lamps = [];                              // what is inside each block of glass. `move` is there once its light has been drawn
 function fill(slice, id, box, nth, cut) {
   const { thick, height, back, front } = box;
@@ -160,14 +161,15 @@ function fill(slice, id, box, nth, cut) {
   };
   // A block with numbers to learn can show them, or the blame on them. These pictures are the big ones, too much work for a small
   // machine while something moves. So both are drawn once for each model and kept: the second in advance, see lightUp().
-  // The optimizer's copy of the numbers changes with every step, so that picture is drawn each time it is asked for.
-  const learned = LEARNED.includes(id), drawn = {}, keptNow = () => drawn[DATA.trained] ??= {};
+  // The optimizer's copy of the numbers changes with every step, and the neurons with every token, so those pictures are drawn each time they are asked for.
+  const learned = LEARNED.includes(id), kept = !learned ? [] : id === "mlp" ? ["blame"] : ["own", "blame"], drawn = {}, keptNow = () => drawn[DATA.trained] ??= {};
   const lamp = { id, strands, ends, move: null, lit: null, light() {       // lit: the model its light is for, by its steps of training
-    const shown = showing(), { marked, move, place, blobs } = learned && shown !== "copy" ? keptNow()[shown] ??= make(shown) : make(shown);
+    const shown = showing(), { marked, move, place, blobs } = kept.includes(shown) ? keptNow()[shown] ??= make(shown) : make(shown), there = lamp.move === move;
     lamp.move = move;
     lamp.lit = DATA.trained;
     // marked: what the chosen part works on. For backprop, the optimizer and the training loop, that is every block with numbers to learn
     for (const node of [strands, ends, rim]) node.classList.toggle("is-marked", marked || (learned && !!active?.learns));
+    if (there) return;                         // the picture it kept is the one on show
     [strands, ends].forEach(async (image, i) => {
       const blob = await blobs[i];
       if (lamp.move !== move) return;                                      // it shows something else by now
@@ -176,9 +178,9 @@ function fill(slice, id, box, nth, cut) {
       image.setAttribute("href", URL.createObjectURL(blob));
     });
   }, prepare() {                               // draws one that is still missing, and says whether there was any
-    const missing = learned ? ["own", "blame"].filter((shown) => !keptNow()[shown]) : [];
-    if (missing.length) keptNow()[missing[0]] = make(missing[0]);
-    return missing.length > 0;
+    const missing = kept.find((shown) => !keptNow()[shown]);
+    if (missing) keptNow()[missing] = make(missing);
+    return !!missing;
   } };
   lamps.push(lamp);
 }
@@ -191,20 +193,31 @@ let lighting = 0;                              // the timer of the next one
 function lightUp() {
   clearTimeout(lighting);
   const waiting = lamps.filter((lamp) => lamp.lit !== DATA.trained);
-  const next = waiting.find((lamp) => inView.includes(lamp.id)) ?? waiting[0];   // the chosen part goes first, with what it reads and writes
-  if (next) light(next.id);
+  // the chosen part goes first, with what it reads and writes. The MLP goes last while it is not known where its neurons lie: that is worked out here, a slice at a time
+  const next = waiting.find((lamp) => inView.includes(lamp.id)) ?? waiting.find((lamp) => laid || lamp.id !== "mlp") ?? waiting[0];
+  if (next?.id === "mlp" && !laid) laying.next();
+  else if (next) light(next.id);
   else if (!lamps.some((lamp) => lamp.prepare())) return;                  // last, what some blocks will show later
   lighting = setTimeout(lightUp, 30);
 }
-// Draws the light of some parts again, because what they hold has changed. Those in view get to see the new light come in.
+// Draws the light of some parts again, because what they hold has changed. It waits a moment: so the panel can follow the click first, and of several clicks in a row only the last
+// one counts. Those in view get to see the new light come in. The others wait until it has.
 function relight(...ids) {
-  ids = ids.filter((id) => lamps.some((lamp) => lamp.id === id && lamp.move));   // without light yet, a part will get the new one anyway
-  ids.forEach(light);
-  shine(...ids);
+  const changed = lamps.filter((lamp) => ids.includes(lamp.id) && lamp.move);    // without light yet, a part will get the new one anyway
+  if (!changed.length) return;
+  for (const lamp of changed) lamp.lit = null;
+  clearTimeout(lighting);
+  lighting = setTimeout(() => {
+    const now = lamps.filter((lamp) => lamp.lit === null && lamp.move && (inView.includes(lamp.id) || active?.learns?.includes(lamp.id)));
+    now.forEach((lamp) => lamp.light());
+    shine(...now.map(({ id }) => id));
+    lighting = setTimeout(lightUp, beam < 1 ? BEAM + 100 : 200);
+  }, 100);
 }
 function shine(...ids) {
-  running = ids.filter((id) => inView.includes(id));
-  if (!running.length) return;
+  ids = ids.filter((id) => inView.includes(id));
+  if (!ids.length) return;
+  running = ids;
   beam = 0;
   run();
 }
@@ -229,14 +242,16 @@ function sendBlame(ms = ROUND) {
 
 // Sends the arm for the token that was drawn last. A busy arm finishes first, and then goes for the newest one.
 function sendArm() {
-  if (fetching < 1) return;
+  if (fetching < 1 || !last) return;           // without data nothing was drawn
   fetched = last;
   if (still || !target) {                      // no motion wanted, or no arm to see: the token is there at once
-    relight("probabilities", "next");
+    ["probabilities", "next"].forEach(light);
+    shine("probabilities", "next");
     if (!isOver(fetched)) lap();
     return;
   }
-  relight("probabilities");
+  light("probabilities");                      // at once, not by relight(): the arm must not set out before it has something to fetch
+  shine("probabilities");
   fetching = 0;
   run();
 }
@@ -244,11 +259,13 @@ function sendArm() {
 // The slices standing on the plate, back to front so nearer ones cover farther ones.
 const placed = {};                             // how many slices of each part stand on the plate so far
 const pictured = [];                           // the slices with something inside that the next slice can hide
+const toCome = [];                             // the slices of a built part that are still to come: they do not light up with it
 LINE.forEach(([id, thick, height], i) => {
   placed[id] = (placed[id] || 0) + 1;
   // a part that appears several times can say that only its first sheets exist yet
   const built = BUILT[id] && placed[id] <= (BUILT[id].sheets ?? Infinity);
   const g = instance(id, built);
+  if (BUILT[id] && !built) toCome.push(g);
   const bars = id === "probabilities" ? BARS : 1;              // probabilities stand as a row of bars, a few of the highest
   const y0 = id === "next" ? FRONT - 0.8 : BACK;               // the new token is a single tile
   const step = (FRONT - y0) / bars, inset = bars > 1 ? 0.2 : 0;
@@ -257,11 +274,20 @@ LINE.forEach(([id, thick, height], i) => {
   for (let b = 0; b < bars; b++) {             // the far ones first
     const back = y0 + b * step + inset, front = y0 + (b + 1) * step - inset;
     setBox(makeBox(slice), 0, thick, back, front, 0, height);
-    if (holds) fill(slice, id, { thick, height, back, front }, bars - 1 - b);
+    if (holds) fill(slice, id, { thick, height, back, front }, bars > 1 ? bars - 1 - b : placed[id] - 1);
   }
   if (holds && i < LINE.length - 1) pictured.push(i);
   redraw.push((pos) => slice.setAttribute("transform", "translate(" + pt(pos[i][0], 0, 0) + ")"));
 });
+// The light runs through the network of the MLP as through the model: from left to right, or for blame from right to left. left: the share of the way it still has to go, below 0 for blame
+const wired = lamps.find(({ id }) => id === "mlp"), swept = wired && el("rect", { y: -400, height: 800 }, el("clipPath", { id: "swept" }, wired.ends.parentNode));
+wired?.ends.setAttribute("clip-path", "url(#swept)");
+function sweep(left) {
+  const [, thick] = LINE.find(([id]) => id === "mlp"), [x0, x1] = [sx(0, FRONT), sx(thick, BACK)], wide = (x1 - x0) * (1 - Math.abs(left));
+  swept.setAttribute("x", left < 0 ? x1 - wide : x0);
+  swept.setAttribute("width", wide);
+}
+if (wired) sweep(0);                           // all of it, also where nothing moves
 
 // A block standing on the far path, level with one of the slices. Drawn once, like a slice, and then only moved.
 function stand(id, level, half, height, past = 0) {
@@ -352,6 +378,7 @@ function aim() {
   const scene = {
     next: () => [corners(pos[bars][0], pos[bars + 1][1], BACK, LOOP[1], 0, 3.1), 28],                  // with room for the arm over them
     loss: () => [corners(pos[bars][0], middle(pos, "probabilities") + LOSS + 0.6, BACK, FRONT + 2.15, 0, 2.6), 28],
+    mlp: () => [corners(...pos[spots[0]], BACK, FRONT, 0, LINE[spots[0]][2]), 34],     // it is tall, and what is in it is small: as near as can be
     training: () => [corners(pos[0][0], middle(pos, "embedding") + 0.7, FRONT - 2, FRONT + 2.15, 0, 2), 28],      // from the text to the optimizer
   }[active?.id];
   if (!scene && !spots.length) return whole;   // nothing is chosen, or the part is not a block on the line
@@ -410,6 +437,7 @@ function draw() {
     // how far the block has gone dark: the old token goes out once the arm has the new one, and where backprop sends blame nothing shows before it
     const out = branch ? Number(dark && came === 0) : id === "next" && fetching < PUT ? clamp((fetching - TAKE) / 0.1) : 0;
     ends.setAttribute("transform", move(left));
+    if (id === "mlp") sweep(left);
     ends.style.transition = left || out ? "none" : "";                     // on the way its brightness follows this clock. After that it settles softly
     ends.style.opacity = out ? 1 - out : left ? Math.min(1, came * 5) : "";
     strands.style.opacity = out ? 1 - out : "";
@@ -508,6 +536,19 @@ function centre() {
   stage.scrollBy({ left: a.left + a.width / 2 - b.left - b.width / 2, behavior: still ? "auto" : "smooth" });
 }
 
+// The slices that are to be seen whole with a part: its own, and of what it reads the last one before it, of what it writes the first one after it. Vectors stand on both sides of the MLP.
+function seenWith({ id, takes, gives }) {
+  const slices = (part) => pictured.filter((i) => LINE[i][0] === part), own = slices(id);
+  return [...own, ...slices(takes).filter((i) => !(i > own[0])).slice(-1), ...slices(gives).filter((i) => i > own[0]).slice(0, 1)];
+}
+
+// How much of a part is built. The plate shows the finished model, where some parts stand several times, and maybe not all of them exist yet
+function howBuilt({ id }) {
+  if (!BUILT[id]) return "Not built yet";
+  const { sheets } = BUILT[id], all = placed[id];
+  return sheets < all ? "Built: the first " + (sheets > 1 ? sheets + " " : "") + "of its " + all + " blocks" : "Built";
+}
+
 // What is shown for a part comes in piece by piece, each a little after the one before.
 function arrive(panel, view) {
   if (still) return;
@@ -549,30 +590,40 @@ function select(id, turned = false) {
       fetched = last;
       light("next");
     }
+    if (moved && guest !== null) {             // a token that is not in the example was only the MLP's: its neurons turn back to the example
+      guest = null;
+      if (!active?.learns) relight("mlp");     // or it gets its light below
+    }
     // for these parts the bars show other tokens
-    if (before?.id === "next" || [before?.id, active?.id].some((id) => ["loss", "backprop"].includes(id))) light("probabilities");
+    if (moved && before?.id === "next" || [before?.id, active?.id].some((id) => ["loss", "backprop"].includes(id))) light("probabilities");
     if (before?.learns || ["optimizer", "training"].includes(active?.id)) {      // the blocks with numbers to learn show something else now, or get their mark. See showing()
       blamed = ROUND + BEAM;
-      LEARNED.forEach(light);
+      LEARNED.filter((id) => lamps.some((lamp) => lamp.id === id && lamp.move)).forEach(light);      // one without light yet gets it when its turn comes, see lightUp()
     }
     if ([before?.id, active?.id].includes("backprop")) light("loss");      // there the blame sets out
+    for (const lamp of lamps) if (lamp.lit === null && lamp.move && inView.includes(lamp.id)) lamp.light();      // put off by relight(), and in view now
   }
   fig.classList.toggle("has-active", !!active);
-  for (const node of pieces()) node.classList.toggle("is-active", !!active && node.dataset.part === active.id);
+  for (const node of pieces()) {
+    const chosen = !!active && node.dataset.part === active.id, waits = toCome.includes(node);
+    node.classList.toggle("is-active", chosen && !waits);
+    node.classList.toggle("is-later", chosen && waits);
+  }
   wheel.go(ENTRIES.indexOf(active));
   // the address says which model and which part. The path stays the same, so it works from file:// too
   history.replaceState(null, "", (BUILT.trained === 0 ? "?before" : location.pathname) + "#" + (active ? active.id : ""));
 
+  const panel = document.getElementById("panel"), within = panel.contains(document.activeElement);      // the keyboard is on something in the panel
   document.getElementById("panel-kind").textContent = active ? number(active) + " · " + active.kind : "overview";
   document.getElementById("panel-name").textContent = active ? active.name : "The pipeline";
   document.getElementById("panel-about").replaceChildren(...(active ? [active.about]
-    : ["Each block is one part of the model, in the order the text passes through it. A built part is a block of glass, and the light inside it is what it really holds: words, tokens or numbers (a sample, when there are thousands). The dark ones are still to come. Pick any part to see what it does.", ...whichModel()]));
+    : ["Each block is one part of the model, in the order the text passes through it. A built part is a block of glass, and the light inside it is what it really holds: words, tokens, neurons or numbers (a sample, when there are too many to draw). The dark ones are still to come. Pick any part to see what it does.", ...whichModel()]));
   const data = active && BUILT[active.id];
   const flowBox = document.getElementById("panel-flow");       // what comes into the part and what goes out
   flowBox.replaceChildren();
   if (data && typeof flow === "function") flow(active, flowBox);
   const status = document.getElementById("panel-status");
-  status.textContent = !active ? "" : data ? "Built" : "Not built yet";
+  status.textContent = active ? howBuilt(active) : "";
   status.classList.toggle("is-built", !!data);
   const code = document.getElementById("panel-code");
   code.hidden = !data;
@@ -592,10 +643,12 @@ function select(id, turned = false) {
   const view = document.getElementById("panel-view"), carry = turned && carryOver(view);
   view.replaceChildren();
   if (data && typeof VIEWS !== "undefined" && VIEWS[active.id]) VIEWS[active.id](data, view);
-  if (turned) carry(); else arrive(document.getElementById("panel"), view);
+  if (turned) carry(); else arrive(panel, view);
+  if (within && (!panel.contains(document.activeElement) || document.activeElement.hidden)) document.getElementById("panel-name").focus({ preventScroll: true });      // it has gone, so the keyboard goes on from the new name
 
   say(active);
-  roomy = LINE.map(([part], i) => pictured.includes(i) && inView.includes(part) ? 1 : 0);      // their faces are to be seen whole
+  const seen = active ? seenWith(active) : [];
+  roomy = LINE.map((_, i) => (seen.includes(i) ? 1 : 0));
   if (active && !turned) setOpen(true); else run();
   if (fresh && active?.id === "next") sendArm();
   if ((fresh && active?.id === "backprop" || moved && active?.id === "training") && branches.length) sendBlame();

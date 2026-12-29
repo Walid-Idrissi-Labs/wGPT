@@ -1,7 +1,7 @@
 // The parts of the model, in the order text passes through them.
 // `takes` names the data part that a part is made from, and `gives` the one that an operation writes.
 
-const LEARNED = ["unembedding", "embedding"];    // the parts with numbers to learn, in the order the blame reaches them
+const LEARNED = ["unembedding", "mlp", "embedding"];    // the parts with numbers to learn, in the order the blame reaches them
 
 const PARTS = [
   { id: "text", name: "text", kind: "data",
@@ -26,7 +26,7 @@ const PARTS = [
 
   { id: "vectors", name: "vectors", kind: "data",
     line: "one vector per token",
-    about: "One vector for each token, side by side. Every block that follows reads these vectors and adds a little to them, so they carry more and more about the text." },
+    about: "One vector for each token, side by side. Every block that follows reads these vectors and adds to them, so they carry more and more about the text." },
 
   { id: "norm", name: "layer norm", kind: "operation",
     line: "keeps the numbers in range",
@@ -36,9 +36,9 @@ const PARTS = [
     line: "where tokens talk to each other",
     about: "Each token asks a question, every token before it offers an answer, and the best matches are mixed into the asker's vector. This is how a word learns from its context." },
 
-  { id: "mlp", name: "MLP", kind: "operation",
+  { id: "mlp", name: "MLP", kind: "operation", takes: "vectors", gives: "vectors",
     line: "where each token thinks alone",
-    about: "A layer of neurons that looks at one vector at a time and adds what it knows. Much of what the model has memorised is thought to live here." },
+    about: "A token comes in as a vector, a list of numbers. A crowd of neurons, four times its size, reads it. Each one weighs all the numbers in its own way: if the result is above zero it fires, if not it stays silent. The ones that fire add to the vector. Every token goes through alone. The name is short for multilayer perceptron." },
 
   { id: "unembedding", name: "unembedding", kind: "operation", takes: "vectors", gives: "logits",
     line: "turns a vector into scores",
@@ -87,8 +87,8 @@ const LINE = [
   ["position", 0.8, 3.0],
   ["vectors", 0.14, 4.0],
 
-  ["norm", 0.3, 4.0], ["attention", 2.4, 4.4], ["norm", 0.3, 4.0], ["mlp", 2.0, 5.6], ["vectors", 0.14, 4.0],   // block 1
-  ["norm", 0.3, 4.0], ["attention", 2.4, 4.4], ["norm", 0.3, 4.0], ["mlp", 2.0, 5.6], ["vectors", 0.14, 4.0],   // block 2
+  ["norm", 0.3, 4.0], ["attention", 2.4, 4.4], ["norm", 0.3, 4.0], ["mlp", 4.8, 5.6], ["vectors", 0.14, 4.0],   // block 1
+  ["norm", 0.3, 4.0], ["attention", 2.4, 4.4], ["norm", 0.3, 4.0], ["mlp", 4.8, 5.6], ["vectors", 0.14, 4.0],   // block 2
 
   ["norm", 0.3, 4.0],
   ["unembedding", 2.0, 4.8],
