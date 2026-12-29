@@ -17,11 +17,11 @@ from wgpt.tokenizer import Tokenizer
 
 BATCH_SIZE = 64                             # pieces of text in one step
 CONTEXT = 128                               # tokens in one piece
-LEARNING_RATE = 1.0                         # the size of a step. Since the model has ReLU in it, 3 is too much: the loss goes up and down, and only one neuron in eight still fires
+LEARNING_RATE = 1.0                         # the size of a step. Larger steps learn faster, but one that overshoots makes the next overshoot more, and the model is lost: at 1.5 from one random start in three, at 3 within thirty steps
 # after how many steps we look at the model and keep a copy of it: often at first, where it changes fastest. The last one ends the run
 MOMENTS = (0, 1, 2, 3, 6, 10, 18, 32, 56, 100, 178, 316, 562, 1_000, 1_778, 3_162, 5_623, 10_000)
 SEED = 0                                    # the same seed gives the same run
-RUN = "mlp"                                 # the name of this run. Its file stays when a later model is trained under another name
+RUN = "attention"                           # the name of this run. Its file stays when a later model is trained under another name
 CHECKPOINTS = Path("checkpoints")           # where runs are kept
 MAX_RUN_GB = 0.5                            # a run that would take more memory than this is not started
 
@@ -33,8 +33,8 @@ def get_batch(ids, batch_size, context, rng):
     return pieces[:, :-1], pieces[:, 1:]
 
 
-def evaluate(model, ids, tokens=200_000, run=10_000):
-    """The loss of the model on the first tokens of a text, a run at a time so that it needs little memory.
+def evaluate(model, ids, tokens=200_000, run=CONTEXT):
+    """The loss of the model on the first tokens of a text, a piece at a time: the model reads no more than its context at once, and this way it needs little memory.
 
     It runs the model, so call it between two steps, never between forward and backward.
     """
@@ -52,9 +52,9 @@ def memory_gauge():
 
 def check_memory(config):
     """Stops the program before a run that would take too much memory, or when the Mac has too little to hand for it."""
-    # in GB: Python and numpy themselves, plus about a dozen arrays as big as the widest one of a pass (a batch, or a run of evaluate): the scores, or the neurons of the MLP
-    widest = max(config.vocab_size, 4 * config.d_model)
-    needs = 0.03 + 12 * 4 * max(BATCH_SIZE * CONTEXT, 10_000) * widest / 2**30
+    # in GB: Python and numpy themselves, plus about sixteen arrays as big as the widest one of a pass over a batch: the scores, the neurons of the MLP, or the shares of attention. Measured: this run takes 0.16 GB
+    widest = max(config.vocab_size, 4 * config.d_model, CONTEXT)
+    needs = 0.03 + 16 * 4 * BATCH_SIZE * CONTEXT * widest / 2**30
     gauge = memory_gauge()
     if needs > MAX_RUN_GB or gauge - 6 * needs < 50:               # every GB we take lowers the gauge by about 6, and we stay well clear of where macOS starts to swap
         raise SystemExit(f"not started: the run would take {needs:.2f} GB and the memory gauge reads {gauge}")
@@ -75,7 +75,7 @@ def fit(model, train, valid, rng):
             model.backward(loss.backward())                                # the blame on every number
             optimizer.step()                                               # every number moves a little
             step += 1
-            if step % 250 == 0 and memory_gauge() < 46:                    # about every two seconds: is the Mac getting short of memory?
+            if step % 250 == 0 and memory_gauge() < 46:                    # about every eight seconds: is the Mac getting short of memory?
                 raise SystemExit(f"stopped after {step:,} steps: the Mac is getting short of memory. Nothing is kept, run it again later")
         on_train, on_valid = evaluate(model, train), evaluate(model, valid)
         kept.append((step, on_train, on_valid, *[getattr(layer, name).copy() for layer, name in model.parameters()]))     # copies of the tables, because the model moves on
@@ -88,7 +88,7 @@ if __name__ == "__main__":
     train = np.memmap(DATA / "train.bin", dtype=np.uint16, mode="r")       # read through a memory map, never loaded whole
     valid = np.memmap(DATA / "valid.bin", dtype=np.uint16, mode="r")       # text the model never trains on
     rng = np.random.default_rng(SEED)
-    config = Config(vocab_size=tokenizer.vocab_size)
+    config = Config(vocab_size=tokenizer.vocab_size, context=CONTEXT)
     model = GPT(config, rng)                                               # made first, so it starts from the same numbers as the page shows
     check_memory(config)
     kept = fit(model, train, valid, rng)

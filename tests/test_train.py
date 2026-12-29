@@ -29,7 +29,7 @@ def pattern_text():
 
 
 def numbers_of(model):
-    """Copies of the seven tables of numbers in the model."""
+    """Copies of the tables of numbers in the model."""
     return [getattr(layer, name).copy() for layer, name in model.parameters()]
 
 
@@ -168,32 +168,38 @@ def test_evaluate_ignores_tokens_after_the_limit_but_not_the_last_target():
     assert train.evaluate(model, last, tokens=1000, run=100) != base
 
 
-def test_evaluate_equals_loss_over_all_predictions_at_once():
-    """With equal runs, evaluate matches the loss over all 1,000 predictions taken in one batch."""
+def test_evaluate_is_the_average_over_pieces_each_read_alone():
+    """With attention made strong, evaluate is the average of the piece losses, each piece read alone, and pieces of 50 give a different number."""
     text = np.random.default_rng(14).integers(0, 8, size=1500)
     model = make_model()
-    full = CrossEntropyLoss().forward(model.forward(text[None, :1000]), text[None, 1:1001])
+    for layer in (model.attention.query, model.attention.key, model.attention.value, model.attention.out):
+        layer.weight *= 50
+    losses = []
+    for i in range(0, 1000, 100):
+        losses.append(CrossEntropyLoss().forward(model.forward(text[None, i:i + 100]), text[None, i + 1:i + 101]))
+    expected = np.mean(losses)
     result = train.evaluate(model, text, tokens=1000, run=100)
-    np.testing.assert_allclose(result, full, rtol=1e-6)
+    np.testing.assert_allclose(result, expected, rtol=1e-6)
+    assert abs(train.evaluate(model, text, tokens=1000, run=50) - expected) > 1e-4
 
 
 def test_evaluate_looks_at_the_first_200_000_tokens_unless_told_otherwise():
-    """Left to itself, evaluate measures 200,000 predictions: the token at index 200,000 is the last one that counts."""
-    text = np.random.default_rng(19).integers(0, 7, size=200_100)      # token 7 never comes
+    """Left to itself, evaluate reads 1,563 pieces of 128 tokens, and the token at index 200,064 is the last one that counts."""
+    text = np.random.default_rng(19).integers(0, 7, size=200_200)      # token 7 never comes
     model = make_model()
     model.unembedding.bias[7] = -30                                    # so the model is very surprised when it does
     base = train.evaluate(model, text)
-    assert base == train.evaluate(model, text, tokens=200_000, run=10_000)
+    assert base == train.evaluate(model, text, tokens=200_000, run=train.CONTEXT)
     later = text.copy()
-    later[200_001:] = 7
+    later[200_065:] = 7
     assert train.evaluate(model, later) == base
     last = text.copy()
-    last[200_000] = 7
+    last[200_064] = 7
     assert train.evaluate(model, last) > base + 1e-5
 
 
 def test_evaluate_changes_neither_the_model_nor_ids():
-    """After evaluate, the seven tables and the text hold the same numbers as before."""
+    """After evaluate, the tables and the text hold the same numbers as before."""
     text = np.random.default_rng(15).integers(0, 8, size=1500)
     text_before = text.copy()
     model = make_model()
@@ -377,26 +383,38 @@ def usual_sizes_with_gauge_100(monkeypatch):
 
 
 def test_check_memory_counts_the_mlp_neurons_when_they_are_the_widest(monkeypatch):
-    """With gauge 100 and the usual sizes, d_model 262 (4 x 262 = 1048 neurons) passes, and d_model 263 (1052) is refused with 'not started'."""
+    """With gauge 100 and the usual sizes, d_model 240 (4 x 240 = 960) passes, and d_model 241 (964) is refused with 'not started'."""
     usual_sizes_with_gauge_100(monkeypatch)
-    assert train.check_memory(Config(vocab_size=8, d_model=262)) is None
+    assert train.check_memory(Config(vocab_size=8, d_model=240)) is None
     with pytest.raises(SystemExit) as info:
-        train.check_memory(Config(vocab_size=8, d_model=263))
+        train.check_memory(Config(vocab_size=8, d_model=241))
     assert info.value.code.startswith("not started")
 
 
 def test_check_memory_counts_the_vocabulary_when_it_is_the_widest(monkeypatch):
-    """With gauge 100 and the usual sizes, vocab 1051 (d_model 64) passes, and vocab 1052 is refused with 'not started'."""
+    """With gauge 100 and the usual sizes, vocab 962 (d_model 64) passes, and vocab 963 is refused with 'not started'."""
     usual_sizes_with_gauge_100(monkeypatch)
-    assert train.check_memory(Config(vocab_size=1051, d_model=64)) is None
+    assert train.check_memory(Config(vocab_size=962, d_model=64)) is None
     with pytest.raises(SystemExit) as info:
-        train.check_memory(Config(vocab_size=1052, d_model=64))
+        train.check_memory(Config(vocab_size=963, d_model=64))
+    assert info.value.code.startswith("not started")
+
+
+def test_check_memory_counts_the_context_when_it_is_the_widest(monkeypatch):
+    """With gauge 100 and batch 64, a context of 350 passes and a context of 353 is refused with 'not started'. Without counting the context, the second run would pass."""
+    usual_sizes_with_gauge_100(monkeypatch)
+    monkeypatch.setattr(train, "CONTEXT", 350)
+    assert train.check_memory(Config(vocab_size=8, d_model=64)) is None
+    monkeypatch.setattr(train, "CONTEXT", 353)
+    with pytest.raises(SystemExit) as info:
+        train.check_memory(Config(vocab_size=8, d_model=64))
     assert info.value.code.startswith("not started")
 
 
 def test_run_name_and_checkpoints_folder_have_the_agreed_values():
-    """RUN is a non-empty string with no slash, and CHECKPOINTS is the folder Path('checkpoints')."""
+    """RUN is 'attention', a non-empty string with no slash, and CHECKPOINTS is the folder Path('checkpoints'). Each kept run has its own name, so a new one does not write over an older one."""
     assert isinstance(train.RUN, str) and train.RUN
+    assert train.RUN == "attention"
     assert "/" not in train.RUN
     assert train.CHECKPOINTS == Path("checkpoints")
 

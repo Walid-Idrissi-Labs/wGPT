@@ -1,7 +1,11 @@
-"""Tests for the GPT model: config defaults, table shapes, the embedding start, forward through the embedding, MLP and unembedding, position rules, and generate."""
+"""Tests for the GPT model: config defaults, table shapes, the embedding start, forward through the embedding, attention, MLP and unembedding, position rules, and generate."""
+
+import math
 
 import numpy as np
+import pytest
 
+from wgpt.attention import Attention
 from wgpt.embedding import Embedding
 from wgpt.linear import Linear
 from wgpt.mlp import MLP
@@ -10,20 +14,76 @@ from wgpt.model import GPT, Config
 VOCAB, D = 87, 64
 
 
+def project(vec, table, bias):
+    """One vector times a table plus the bias, summed one product at a time in plain loops."""
+    result = []
+    for j in range(table.shape[1]):
+        total = bias[j]
+        for i in range(len(vec)):
+            total += vec[i] * table[i, j]
+        result.append(total)
+    return result
+
+
+def numpy_logits(model, ids, use_attention=True):
+    """Logits worked out in numpy: embedding, attention text by text if asked, the MLP, then unembedding."""
+    x = model.embedding.weight[ids]
+    if use_attention:
+        att = model.attention
+        mask = np.tri(ids.shape[1], dtype=bool)
+        added = []
+        for xb in x:
+            Q = xb @ att.query.weight + att.query.bias
+            K = xb @ att.key.weight + att.key.bias
+            V = xb @ att.value.weight + att.value.bias
+            scores = np.where(mask, Q @ K.T / math.sqrt(xb.shape[1]), -np.inf)
+            e = np.exp(scores - scores.max(axis=1, keepdims=True))
+            shares = e / e.sum(axis=1, keepdims=True)
+            added.append((shares @ V) @ att.out.weight + att.out.bias)
+        x = x + np.stack(added)
+    fired = np.maximum(x @ model.mlp.hidden.weight + model.mlp.hidden.bias, 0)
+    x = x + (fired @ model.mlp.out.weight + model.mlp.out.bias)
+    return x @ model.unembedding.weight + model.unembedding.bias
+
+
+def small_model():
+    """A float64 model with vocab 9 and d_model 4 whose every table is random, so attention clearly matters."""
+    rng = np.random.default_rng(21)
+    model = GPT(Config(vocab_size=9, d_model=4), rng)
+    for layer, name in model.parameters():
+        setattr(layer, name, rng.standard_normal(getattr(layer, name).shape))
+    return model
+
+
+def small_generate_model():
+    """A float64 model with vocab 8, d_model 4 and context 5, every table random, and END (id 0) almost never drawn."""
+    rng = np.random.default_rng(31)
+    model = GPT(Config(vocab_size=8, d_model=4, context=5), rng)
+    for layer, name in model.parameters():
+        setattr(layer, name, rng.standard_normal(getattr(layer, name).shape))
+    model.unembedding.bias[0] = -100
+    return model
+
+
 def test_config_defaults_and_override():
-    """d_model defaults to 64; an explicit d_model is kept and sets the table sizes, the MLP included."""
+    """d_model defaults to 64 and context to 128; explicit values are kept and set the table sizes, the MLP and attention included."""
     assert Config(vocab_size=VOCAB).d_model == 64
-    small = Config(vocab_size=VOCAB, d_model=16)
+    assert Config(vocab_size=VOCAB).context == 128
+    small = Config(vocab_size=VOCAB, d_model=16, context=32)
     assert small.d_model == 16
+    assert small.context == 32
     model = GPT(small, np.random.default_rng(0))
+    assert model.context == 32
     assert model.embedding.weight.shape == (VOCAB, 16)
     assert model.unembedding.weight.shape == (16, VOCAB)
     assert model.mlp.hidden.weight.shape == (16, 64)
     assert model.mlp.out.weight.shape == (64, 16)
+    for part in (model.attention.query, model.attention.key, model.attention.value, model.attention.out):
+        assert part.weight.shape == (16, 16)
 
 
 def test_table_shapes_for_default_config():
-    """embedding.weight is (87, 64); unembedding is (64, 87) and (87,); the MLP hidden layer is (64, 256) and (256,), its out layer (256, 64) and (64,)."""
+    """embedding.weight is (87, 64); unembedding is (64, 87) and (87,); the MLP hidden layer is (64, 256) and (256,), its out layer (256, 64) and (64,); the eight attention tables are (64, 64) and (64,), and all tables hold 60,951 numbers."""
     model = GPT(Config(vocab_size=VOCAB), np.random.default_rng(0))
     assert model.embedding.weight.shape == (VOCAB, D)
     assert model.unembedding.weight.shape == (D, VOCAB)
@@ -32,6 +92,10 @@ def test_table_shapes_for_default_config():
     assert model.mlp.hidden.bias.shape == (256,)
     assert model.mlp.out.weight.shape == (256, 64)
     assert model.mlp.out.bias.shape == (64,)
+    for part in (model.attention.query, model.attention.key, model.attention.value, model.attention.out):
+        assert part.weight.shape == (64, 64)
+        assert part.bias.shape == (64,)
+    assert sum(getattr(layer, name).size for layer, name in model.parameters()) == 60951
 
 
 def test_embedding_table_matches_a_plain_embedding():
@@ -42,35 +106,42 @@ def test_embedding_table_matches_a_plain_embedding():
 
 
 def test_forward_shape_and_formula():
-    """Logits for (2, 5) ids are (2, 5, 87) float32 and equal embedding, then the MLP added on top, then unembedding."""
+    """Logits for (2, 5) ids are (2, 5, 87) float32 and equal the embedding, then attention, then the MLP, then unembedding, all worked out in numpy."""
     model = GPT(Config(vocab_size=VOCAB), np.random.default_rng(0))
     ids = np.array([[1, 4, 86, 0, 7], [3, 3, 50, 12, 9]], dtype=np.uint16)
     logits = model.forward(ids)
     assert logits.shape == (2, 5, VOCAB)
     assert logits.dtype == np.float32
-    x = model.embedding.weight[ids]
-    fired = np.maximum(x @ model.mlp.hidden.weight + model.mlp.hidden.bias, 0)
-    x = x + (fired @ model.mlp.out.weight + model.mlp.out.bias)
-    expected = x @ model.unembedding.weight + model.unembedding.bias
-    np.testing.assert_allclose(logits, expected, rtol=1e-5, atol=1e-7)
+    np.testing.assert_allclose(logits, numpy_logits(model, ids), rtol=1e-5, atol=1e-7)
 
 
 def test_forward_matches_a_plain_loop_on_a_tiny_float64_model():
-    """On a float64 model with vocab 7 and d_model 3 (12 neurons), forward equals a plain loop over each position, and some neurons fire while others stay silent."""
+    """On a float64 model with vocab 7 and d_model 3 (12 neurons), forward equals a plain loop with attention and the MLP, some neurons fire while others stay silent, and attention does not just share evenly."""
     rng = np.random.default_rng(11)
     model = GPT(Config(vocab_size=7, d_model=3), rng)
     for layer, name in model.parameters():
         setattr(layer, name, rng.standard_normal(getattr(layer, name).shape))
     ids = np.array([[1, 4, 1, 6, 0], [2, 2, 5, 3, 4]])
     table = model.embedding.weight
+    att = model.attention
     w1, b1 = model.mlp.hidden.weight, model.mlp.hidden.bias
     w2, b2 = model.mlp.out.weight, model.mlp.out.bias
     u, c = model.unembedding.weight, model.unembedding.bias
     expected = np.zeros((2, 5, 7))
-    fired, silent = 0, 0
+    fired, silent, uneven = 0, 0, False
     for b in range(2):
+        xs = [table[ids[b, t]] for t in range(5)]
+        qs = [project(x, att.query.weight, att.query.bias) for x in xs]
+        ks = [project(x, att.key.weight, att.key.bias) for x in xs]
+        vs = [project(x, att.value.weight, att.value.bias) for x in xs]
         for t in range(5):
-            x = table[ids[b, t]]
+            exps = [math.exp(sum(qs[t][i] * ks[s][i] for i in range(3)) / math.sqrt(3)) for s in range(t + 1)]
+            total = sum(exps)
+            shares = [e / total for e in exps]
+            uneven = uneven or any(abs(sh - 1 / (t + 1)) > 0.01 for sh in shares)
+            mix = [sum(shares[s] * vs[s][j] for s in range(t + 1)) for j in range(3)]
+            added = project(mix, att.out.weight, att.out.bias)
+            x = [xs[t][i] + added[i] for i in range(3)]
             fired_values = np.zeros(12)
             for j in range(12):
                 pre = sum(x[i] * w1[i, j] for i in range(3)) + b1[j]
@@ -82,28 +153,40 @@ def test_forward_matches_a_plain_loop_on_a_tiny_float64_model():
             y = [x[i] + sum(fired_values[j] * w2[j, i] for j in range(12)) + b2[i] for i in range(3)]
             for k in range(7):
                 expected[b, t, k] = sum(y[i] * u[i, k] for i in range(3)) + c[k]
-    assert fired > 0 and silent > 0
-    np.testing.assert_allclose(model.forward(ids), expected, rtol=1e-12, atol=1e-12)
+    assert fired > 0 and silent > 0 and uneven
+    np.testing.assert_allclose(model.forward(ids), expected, rtol=1e-10, atol=1e-10)
 
 
-def test_mlp_adds_to_the_vector_and_does_not_replace_it():
-    """With the MLP output set to 0 the logits equal the plain embedding-then-unembedding formula, and with the MLP they differ from it."""
+def test_attention_adds_to_the_vector_and_does_not_replace_it():
+    """With attention on, the logits differ from the formula without it; with attention.out set to 0 they equal that formula."""
+    model = GPT(Config(vocab_size=VOCAB), np.random.default_rng(0))
+    ids = np.array([[1, 4, 86, 0, 7], [3, 3, 50, 12, 9]], dtype=np.uint16)
+    without = numpy_logits(model, ids, use_attention=False)
+    assert not np.allclose(model.forward(ids), without, rtol=1e-5, atol=1e-7)
+    model.attention.out.weight[...] = 0
+    model.attention.out.bias[...] = 0
+    np.testing.assert_allclose(model.forward(ids), without, rtol=1e-5, atol=1e-7)
+
+
+def test_with_attention_and_mlp_switched_off_the_logits_are_plain():
+    """With attention.out and mlp.out (weight and bias) all set to 0, the logits equal the plain embedding then unembedding formula."""
     model = GPT(Config(vocab_size=VOCAB), np.random.default_rng(0))
     ids = np.array([[1, 4, 86, 0, 7], [3, 3, 50, 12, 9]], dtype=np.uint16)
     plain = model.embedding.weight[ids] @ model.unembedding.weight + model.unembedding.bias
-    assert not np.allclose(model.forward(ids), plain, rtol=1e-5, atol=1e-7)
-    model.mlp.out.weight[...] = 0
-    model.mlp.out.bias[...] = 0
+    for layer in (model.attention.out, model.mlp.out):
+        layer.weight[...] = 0
+        layer.bias[...] = 0
     np.testing.assert_allclose(model.forward(ids), plain, rtol=1e-5, atol=1e-7)
 
 
-def test_model_tables_are_made_in_order_embedding_unembedding_then_mlp():
-    """GPT(Config(vocab_size=87)) from default_rng(0) has the same tables as Embedding, Linear and MLP made in that order from one default_rng(0)."""
+def test_model_tables_are_made_in_order_embedding_unembedding_mlp_then_attention():
+    """GPT(Config(vocab_size=87)) from default_rng(0) has the same tables as Embedding, Linear, MLP and Attention made in that order from one default_rng(0)."""
     model = GPT(Config(vocab_size=VOCAB), np.random.default_rng(0))
     rng = np.random.default_rng(0)
     embedding = Embedding(VOCAB, D, rng)
     unembedding = Linear(D, VOCAB, rng)
     mlp = MLP(D, rng)
+    attention = Attention(D, rng)
     np.testing.assert_array_equal(model.embedding.weight, embedding.weight)
     np.testing.assert_array_equal(model.unembedding.weight, unembedding.weight)
     np.testing.assert_array_equal(model.unembedding.bias, unembedding.bias)
@@ -111,21 +194,63 @@ def test_model_tables_are_made_in_order_embedding_unembedding_then_mlp():
     np.testing.assert_array_equal(model.mlp.hidden.bias, mlp.hidden.bias)
     np.testing.assert_array_equal(model.mlp.out.weight, mlp.out.weight)
     np.testing.assert_array_equal(model.mlp.out.bias, mlp.out.bias)
+    for part, want in (
+        (model.attention.query, attention.query),
+        (model.attention.key, attention.key),
+        (model.attention.value, attention.value),
+        (model.attention.out, attention.out),
+    ):
+        np.testing.assert_array_equal(part.weight, want.weight)
+        np.testing.assert_array_equal(part.bias, want.bias)
 
 
-def test_each_position_depends_only_on_its_own_token():
-    """The same id gives the same logits at two positions; changing one id changes only that position."""
-    model = GPT(Config(vocab_size=VOCAB), np.random.default_rng(0))
-    ids = np.array([[5, 9, 5, 2]], dtype=np.uint16)
+def test_a_later_token_changes_nothing_before_it():
+    """Changing the token at place 3 leaves the logits at places 0, 1 and 2 the same, and changes the logits at places 3, 4 and 5."""
+    model = small_model()
+    ids = np.array([[5, 2, 5, 7, 1, 5]])
     base = model.forward(ids)
-    # close, not identical: a maths library may add up two rows of one product in a different order
-    np.testing.assert_allclose(base[0, 0], base[0, 2], rtol=0, atol=1e-7)
-
     changed = ids.copy()
-    changed[0, 1] = 40
+    changed[0, 3] = 8
     out = model.forward(changed)
-    assert not np.array_equal(out[0, 1], base[0, 1])
-    np.testing.assert_array_equal(out[0, [0, 2, 3]], base[0, [0, 2, 3]])
+    np.testing.assert_allclose(out[:, :3], base[:, :3], rtol=0, atol=1e-12)
+    for t in (3, 4, 5):
+        assert np.abs(out[0, t] - base[0, t]).max() > 1e-3
+
+
+def test_the_start_of_a_text_does_not_depend_on_what_follows():
+    """forward on the first 3 tokens gives the same logits as the first 3 places of forward on all 6."""
+    model = small_model()
+    ids = np.array([[5, 2, 5, 7, 1, 5]])
+    np.testing.assert_allclose(model.forward(ids[:, :3]), model.forward(ids)[:, :3], rtol=0, atol=1e-12)
+
+
+def test_an_earlier_token_changes_later_places_and_the_same_token_can_differ():
+    """Changing the token at place 0 changes the logits at place 2, and the same token 5 at places 0, 2 and 5 gives different logits."""
+    model = small_model()
+    ids = np.array([[5, 2, 5, 7, 1, 5]])
+    base = model.forward(ids)[0]
+    changed = ids.copy()
+    changed[0, 0] = 8
+    assert np.abs(model.forward(changed)[0, 2] - base[2]).max() > 1e-3
+    for a, b in ((0, 2), (0, 5), (2, 5)):
+        assert np.abs(base[a] - base[b]).max() > 1e-3
+
+
+def test_place_zero_sees_only_its_own_token():
+    """Two texts that start with the same token and go on differently have the same logits at place 0."""
+    model = small_model()
+    ids = np.array([[5, 2, 5, 7, 1, 5], [5, 8, 0, 3, 3, 1]])
+    out = model.forward(ids)
+    np.testing.assert_allclose(out[0, 0], out[1, 0], rtol=0, atol=1e-12)
+
+
+def test_forward_refuses_a_text_longer_than_the_context():
+    """With context 6, texts of 6 tokens work for one or three texts, and a text of 7 tokens raises AssertionError."""
+    model = GPT(Config(vocab_size=8, d_model=4, context=6), np.random.default_rng(0))
+    assert model.forward(np.zeros((1, 6), dtype=np.uint16)).shape == (1, 6, 8)
+    assert model.forward(np.zeros((3, 6), dtype=np.uint16)).shape == (3, 6, 8)
+    with pytest.raises(AssertionError):
+        model.forward(np.zeros((1, 7), dtype=np.uint16))
 
 
 def test_untrained_logits_are_tiny():
@@ -176,6 +301,32 @@ def test_generate_tiny_temperature_takes_the_top_score():
         text.append(int(np.argmax(scores)))
     out = model.generate(prompt, 30, np.random.default_rng(3), temperature=1e-7)
     np.testing.assert_array_equal(out, text)
+
+
+def test_generate_tiny_temperature_takes_the_top_score_in_the_last_window():
+    """At temperature 1e-7 each new token is the argmax of the scores on the last 5 tokens, in a greedy loop that goes past the context."""
+    model = small_generate_model()
+    prompt = np.array([2, 7, 4], dtype=np.uint16)
+    text = list(prompt)
+    for _ in range(12):
+        scores = model.forward(np.array(text[-5:], dtype=np.uint16)[None])[0, -1]
+        text.append(int(np.argmax(scores)))
+    out = model.generate(prompt, 12, np.random.default_rng(3), temperature=1e-7)
+    np.testing.assert_array_equal(out, text)
+
+
+def test_a_prompt_longer_than_the_context_is_fine_and_only_its_last_tokens_count():
+    """A 12-token prompt works, and for several seeds its new tokens equal those from its last 5 tokens alone and do not change when the first 7 tokens change."""
+    model = small_generate_model()
+    prompt = np.array([3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 0], dtype=np.uint16)
+    other = prompt.copy()
+    other[:7] = 0
+    for seed in range(5):
+        full = model.generate(prompt, 10, np.random.default_rng(seed))
+        short = model.generate(prompt[-5:], 10, np.random.default_rng(seed))
+        np.testing.assert_array_equal(full[12:], short[5:])
+        changed = model.generate(other, 10, np.random.default_rng(seed))
+        np.testing.assert_array_equal(changed[12:], full[12:])
 
 
 def test_generate_draws_follow_the_probabilities():

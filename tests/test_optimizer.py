@@ -23,17 +23,25 @@ def loss_of(model, criterion, ids, targets):
 
 
 def numbers(model):
-    """Copies of the seven arrays the optimizer is meant to move."""
+    """Copies of the fifteen arrays the optimizer is meant to move."""
     return [getattr(layer, name).copy() for layer, name in model.parameters()]
 
 
-def test_parameters_lists_seven_pairs_in_order():
-    """model.parameters() gives exactly seven pairs: embedding weight, MLP hidden weight and bias, MLP out weight and bias, unembedding weight and bias, in that order."""
+def test_parameters_lists_fifteen_pairs_in_order():
+    """model.parameters() gives exactly fifteen pairs: embedding weight, attention query, key, value and out weight and bias, MLP hidden weight and bias, MLP out weight and bias, unembedding weight and bias, in that order."""
     model = GPT(Config(vocab_size=87, d_model=16), np.random.default_rng(0))
     pairs = model.parameters()
-    assert len(pairs) == 7
+    assert len(pairs) == 15
     expected = [
         (model.embedding, "weight"),
+        (model.attention.query, "weight"),
+        (model.attention.query, "bias"),
+        (model.attention.key, "weight"),
+        (model.attention.key, "bias"),
+        (model.attention.value, "weight"),
+        (model.attention.value, "bias"),
+        (model.attention.out, "weight"),
+        (model.attention.out, "bias"),
         (model.mlp.hidden, "weight"),
         (model.mlp.hidden, "bias"),
         (model.mlp.out, "weight"),
@@ -59,7 +67,7 @@ def test_step_moves_a_plain_array_in_place():
 
 
 def test_real_model_moves_by_rate_times_gradient_in_place():
-    """After one round with rate 0.5, each of the seven float32 arrays is its old value minus 0.5 times its gradient, in the same object."""
+    """After one round with rate 0.5, each of the fifteen float32 arrays is its old value minus 0.5 times its gradient, in the same object."""
     model = GPT(Config(vocab_size=87, d_model=16), np.random.default_rng(0))
     criterion = CrossEntropyLoss()
     optimizer = SGD(model.parameters(), 0.5)
@@ -81,7 +89,7 @@ def test_real_model_moves_by_rate_times_gradient_in_place():
 
 
 def test_learning_rate_zero_changes_nothing():
-    """With learning rate 0, a step leaves all seven arrays exactly as they were."""
+    """With learning rate 0, a step leaves all fifteen arrays exactly as they were."""
     model = GPT(Config(vocab_size=87, d_model=16), np.random.default_rng(0))
     criterion = CrossEntropyLoss()
     optimizer = SGD(model.parameters(), 0.0)
@@ -145,15 +153,15 @@ def test_one_step_lowers_the_loss_on_the_same_batch():
 
 
 def test_many_steps_halve_the_loss_and_stay_finite():
-    """200 rounds with learning rate 1 on a small model bring the loss on one batch below half its start, with every number finite."""
+    """400 rounds with learning rate 0.3 on a small model bring the loss on one batch below half its start, with every number finite. The rate is small because many rounds on one tiny batch at rate 1 overshoot, and the numbers stop being finite."""
     model = GPT(Config(vocab_size=20, d_model=8), np.random.default_rng(0))
     criterion = CrossEntropyLoss()
-    optimizer = SGD(model.parameters(), 1.0)
+    optimizer = SGD(model.parameters(), 0.3)
     rng = np.random.default_rng(6)
     ids = rng.integers(0, 20, size=(2, 12))
     targets = rng.integers(0, 20, size=(2, 12))
     start = loss_of(model, criterion, ids, targets)
-    for _ in range(200):
+    for _ in range(400):
         train_round(model, criterion, optimizer, ids, targets)
     end = loss_of(model, criterion, ids, targets)
     assert end < start / 2

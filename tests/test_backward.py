@@ -1,4 +1,4 @@
-"""Tests for the hand-written backward pass: the loss, Linear, Embedding and the whole GPT with its MLP, checked by formulas and finite differences."""
+"""Tests for the hand-written backward pass: the loss, Linear, Embedding and the whole GPT with attention and its MLP, checked by formulas and finite differences."""
 
 import math
 
@@ -134,19 +134,23 @@ def test_embedding_backward_sums_shares_per_token():
         assert np.all(w[row] == 0)
 
 
-def test_model_backward_matches_finite_differences_on_all_136_numbers():
-    """For a tiny float64 GPT (vocab 7, d_model 3) with all seven tables random and a batch with repeated tokens, every one of the 136 stored gradients equals its central difference within 1e-7, with some neurons firing and some silent."""
+def test_model_backward_matches_finite_differences_on_all_184_numbers():
+    """For a tiny float64 GPT (vocab 7, d_model 3) with all fifteen tables random and a batch with repeated tokens, every one of the 184 stored gradients equals its central difference within 1e-7, with some neurons firing and some silent, and attention doing something."""
     rng = np.random.default_rng(6)
     model = GPT(Config(vocab_size=7, d_model=3), rng)
     for layer, name in model.parameters():
         setattr(layer, name, rng.standard_normal(getattr(layer, name).shape))
+    assert sum(getattr(layer, name).size for layer, name in model.parameters()) == 184
     ids = rng.integers(0, 7, size=(2, 5))
     targets = rng.integers(0, 7, size=(2, 5))
 
     def loss():
         return CrossEntropyLoss().forward(model.forward(ids), targets)
 
-    pre = model.embedding.weight[ids] @ model.mlp.hidden.weight + model.mlp.hidden.bias
+    x = model.embedding.weight[ids]
+    x = x + model.attention.forward(x)
+    assert np.any(np.abs(model.attention.shares[:, 4, :] - 0.2) > 0.05)
+    pre = x @ model.mlp.hidden.weight + model.mlp.hidden.bias
     assert (pre > 0).any() and (pre <= 0).any()
 
     _backward(model, ids, targets)
@@ -156,7 +160,7 @@ def test_model_backward_matches_finite_differences_on_all_136_numbers():
 
 
 def test_model_backward_overwrites_previous_gradients():
-    """After backward on batch A then batch B, each of the seven gradients equals that of a fresh, identically seeded model that only saw batch B."""
+    """After backward on batch A then batch B, each of the fifteen gradients equals that of a fresh, identically seeded model that only saw batch B."""
     cfg = Config(vocab_size=11, d_model=4)
     rng = np.random.default_rng(7)
     ids_a, targets_a = rng.integers(0, 11, size=(2, 5)), rng.integers(0, 11, size=(2, 5))
@@ -171,7 +175,7 @@ def test_model_backward_overwrites_previous_gradients():
 
 
 def test_default_float32_model_gradients_have_right_dtype_and_step_lowers_loss():
-    """For the default float32 GPT (vocab 87, seed 0), all seven gradients are float32 with their table's shape, and one step of size 1 lowers the loss on the same batch."""
+    """For the default float32 GPT (vocab 87, seed 0), all fifteen gradients are float32 with their table's shape, and one step of size 1 lowers the loss on the same batch."""
     rng = np.random.default_rng(8)
     model = GPT(Config(vocab_size=87, d_model=16), np.random.default_rng(0))
     ids = rng.integers(0, 87, size=(4, 16))
@@ -189,7 +193,7 @@ def test_default_float32_model_gradients_have_right_dtype_and_step_lowers_loss()
 
 
 def test_backward_leaves_weights_inputs_and_logits_unchanged():
-    """backward does not change the seven tables, ids, targets, logits, or the grad it was given."""
+    """backward does not change the fifteen tables, ids, targets, logits, or the grad it was given."""
     rng = np.random.default_rng(9)
     model = GPT(Config(vocab_size=13, d_model=5), rng)
     ids = rng.integers(0, 13, size=(2, 6))
