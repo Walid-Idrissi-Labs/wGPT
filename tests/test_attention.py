@@ -238,3 +238,243 @@ def test_parameters_are_the_eight_tables_in_order():
     for (obj, name), (want_obj, want_name) in zip(params, expected):
         assert obj is want_obj
         assert name == want_name
+
+
+def to_float64(layer):
+    """Turn all eight tables of the layer into float64."""
+    for obj, name in layer.parameters():
+        setattr(obj, name, getattr(obj, name).astype(np.float64))
+
+
+def kept_blame(layer):
+    """The eight kept blames of the layer, in the same order as parameters()."""
+    return [getattr(obj, name + "_grad") for obj, name in layer.parameters()]
+
+
+def test_blame_on_x_and_on_all_eight_tables_matches_nudged_numbers():
+    """With C 3, B 2, T 4 and all eight tables and x random float64, the blame on x (24 numbers) and on each table (48 numbers) matches nudging each number by 1e-6 up and down within 1e-7, and the last token's shares differ by more than 0.05 in both texts."""
+    rng = np.random.default_rng(11)
+    layer = Attention(3, rng)
+    for obj, name in layer.parameters():
+        setattr(obj, name, rng.standard_normal(getattr(obj, name).shape))
+    x = rng.standard_normal((2, 4, 3))
+    R = rng.standard_normal((2, 4, 3))
+
+    def loss():
+        """The number L for the current tables and x."""
+        return (layer.forward(x) * R).sum()
+
+    layer.forward(x)
+    dx = layer.backward(R).copy()
+    kept = [g.copy() for g in kept_blame(layer)]
+    for b in range(2):
+        assert np.ptp(layer.shares[b, 3]) > 0.05
+
+    def nudged(arr):
+        """The change in L per unit of each number of arr, found by nudging each number up and down by 1e-6."""
+        grad = np.zeros_like(arr)
+        for idx in np.ndindex(arr.shape):
+            old = arr[idx]
+            arr[idx] = old + 1e-6
+            up = loss()
+            arr[idx] = old - 1e-6
+            down = loss()
+            arr[idx] = old
+            grad[idx] = (up - down) / 2e-6
+        return grad
+
+    np.testing.assert_allclose(dx, nudged(x), rtol=0, atol=1e-7)
+    for (obj, name), g in zip(layer.parameters(), kept):
+        np.testing.assert_allclose(g, nudged(getattr(obj, name)), rtol=0, atol=1e-7)
+
+
+def test_blame_on_x_and_the_eight_kept_blames_have_their_shapes_and_float32_dtype():
+    """With float32 tables, x and grad, the blame on x is (2, 5, 64) float32, and each kept blame is float32 with the shape of its table."""
+    layer = Attention(D, np.random.default_rng(0))
+    rng = np.random.default_rng(1)
+    x = rng.standard_normal((2, 5, D), dtype=np.float32)
+    grad = rng.standard_normal((2, 5, D), dtype=np.float32)
+    layer.forward(x)
+    dx = layer.backward(grad)
+    assert dx.shape == (2, 5, D)
+    assert dx.dtype == np.float32
+    for (obj, name), g in zip(layer.parameters(), kept_blame(layer)):
+        assert g.shape == getattr(obj, name).shape
+        assert g.dtype == np.float32
+
+
+def test_all_float64_gives_float64_blame_on_x_and_on_the_tables():
+    """With all eight tables, x and grad in float64, the blame on x and each of the eight kept blames are float64."""
+    layer = Attention(D, np.random.default_rng(0))
+    to_float64(layer)
+    rng = np.random.default_rng(1)
+    x = rng.standard_normal((2, 5, D))
+    grad = rng.standard_normal((2, 5, D))
+    layer.forward(x)
+    dx = layer.backward(grad)
+    assert dx.dtype == np.float64
+    for g in kept_blame(layer):
+        assert g.dtype == np.float64
+
+
+def test_twice_the_blame_in_gives_twice_the_blame_out():
+    """After one forward, backward of 2 times grad gives twice the blame on x and twice each kept blame, within 1e-6 relative."""
+    layer = Attention(D, np.random.default_rng(0))
+    rng = np.random.default_rng(1)
+    x = rng.standard_normal((2, 5, D), dtype=np.float32)
+    grad = rng.standard_normal((2, 5, D), dtype=np.float32)
+    layer.forward(x)
+    dx1 = layer.backward(grad).copy()
+    kept1 = [g.copy() for g in kept_blame(layer)]
+    dx2 = layer.backward(2 * grad)
+    np.testing.assert_allclose(dx2, 2 * dx1, rtol=1e-6, atol=1e-12)
+    for g2, g1 in zip(kept_blame(layer), kept1):
+        np.testing.assert_allclose(g2, 2 * g1, rtol=1e-6, atol=1e-12)
+
+
+def test_zero_grad_gives_zero_blame_everywhere():
+    """A grad of all zeros gives a blame on x and on each of the eight tables that is 0 at every number."""
+    layer = Attention(D, np.random.default_rng(0))
+    x = np.random.default_rng(1).standard_normal((2, 5, D), dtype=np.float32)
+    layer.forward(x)
+    dx = layer.backward(np.zeros((2, 5, D), dtype=np.float32))
+    assert np.all(dx == 0)
+    for g in kept_blame(layer):
+        assert np.all(g == 0)
+
+
+def test_blame_on_tokens_after_the_one_with_blame_is_exactly_zero():
+    """If grad is zero except at position 2 of 5 tokens, the blame on x at positions 3 and 4 is exactly 0 in both texts, and the blame at position 2 is not."""
+    layer = Attention(D, np.random.default_rng(0))
+    rng = np.random.default_rng(1)
+    x = rng.standard_normal((2, 5, D), dtype=np.float32)
+    grad = np.zeros((2, 5, D), dtype=np.float32)
+    grad[:, 2] = rng.standard_normal((2, D), dtype=np.float32)
+    layer.forward(x)
+    dx = layer.backward(grad)
+    assert np.all(dx[:, 3:] == 0)
+    assert np.any(dx[:, 2] != 0)
+
+
+def test_each_text_gets_the_same_blame_alone_or_in_a_batch():
+    """In float64, each text gets the same blame on x alone or in a batch of two, and the kept blames of the batch are the sums of the two texts run alone, within 1e-10 relative."""
+    layer = Attention(D, np.random.default_rng(0))
+    sharpen(layer)
+    to_float64(layer)
+    rng = np.random.default_rng(1)
+    x = rng.standard_normal((2, 5, D))
+    grad = rng.standard_normal((2, 5, D))
+    layer.forward(x)
+    dx_batch = layer.backward(grad).copy()
+    kept_batch = [g.copy() for g in kept_blame(layer)]
+    kept_sum = [np.zeros_like(g) for g in kept_batch]
+    for b in range(2):
+        layer.forward(x[b : b + 1])
+        dx_alone = layer.backward(grad[b : b + 1])
+        np.testing.assert_allclose(dx_alone, dx_batch[b : b + 1], rtol=1e-10, atol=1e-12)
+        for total, g in zip(kept_sum, kept_blame(layer)):
+            total += g
+    for got, want in zip(kept_batch, kept_sum):
+        np.testing.assert_allclose(got, want, rtol=1e-10, atol=1e-12)
+
+
+def test_backward_changes_neither_grad_nor_x_nor_the_tables_nor_the_shares():
+    """After backward, grad, x, all eight tables and layer.shares hold exactly the numbers they held before."""
+    layer = Attention(D, np.random.default_rng(0))
+    rng = np.random.default_rng(1)
+    x = rng.standard_normal((2, 5, D), dtype=np.float32)
+    grad = rng.standard_normal((2, 5, D), dtype=np.float32)
+    layer.forward(x)
+    x_before, grad_before = x.copy(), grad.copy()
+    shares_before = layer.shares.copy()
+    tables_before = [getattr(obj, name).copy() for obj, name in layer.parameters()]
+    layer.backward(grad)
+    np.testing.assert_array_equal(x, x_before)
+    np.testing.assert_array_equal(grad, grad_before)
+    np.testing.assert_array_equal(layer.shares, shares_before)
+    for (obj, name), before in zip(layer.parameters(), tables_before):
+        np.testing.assert_array_equal(getattr(obj, name), before)
+
+
+def test_backward_follows_the_latest_forward():
+    """After forward on a 3-token text and then a 5-token text, backward matches a fresh layer with the same tables that only ran the 5-token text, within 1e-6."""
+    layer = Attention(D, np.random.default_rng(0))
+    sharpen(layer)
+    rng = np.random.default_rng(1)
+    x1 = rng.standard_normal((2, 3, D), dtype=np.float32)
+    x2 = rng.standard_normal((2, 5, D), dtype=np.float32)
+    grad = rng.standard_normal((2, 5, D), dtype=np.float32)
+    layer.forward(x1)
+    layer.forward(x2)
+    dx = layer.backward(grad).copy()
+    kept = [g.copy() for g in kept_blame(layer)]
+    fresh = Attention(D, np.random.default_rng(0))
+    for (obj, name), (fresh_obj, fresh_name) in zip(layer.parameters(), fresh.parameters()):
+        setattr(fresh_obj, fresh_name, getattr(obj, name).copy())
+    fresh.forward(x2)
+    np.testing.assert_allclose(dx, fresh.backward(grad), rtol=1e-6, atol=1e-7)
+    for g, fresh_g in zip(kept, kept_blame(fresh)):
+        np.testing.assert_allclose(g, fresh_g, rtol=1e-6, atol=1e-7)
+
+
+def test_one_token_gives_no_blame_to_query_or_key():
+    """With one token per text, the query and key weights and biases get blame exactly 0, while value.weight_grad and out.weight_grad are not all 0."""
+    layer = Attention(D, np.random.default_rng(0))
+    rng = np.random.default_rng(1)
+    x = rng.standard_normal((2, 1, D), dtype=np.float32)
+    grad = rng.standard_normal((2, 1, D), dtype=np.float32)
+    layer.forward(x)
+    layer.backward(grad)
+    assert np.all(layer.query.weight_grad == 0)
+    assert np.all(layer.query.bias_grad == 0)
+    assert np.all(layer.key.weight_grad == 0)
+    assert np.all(layer.key.bias_grad == 0)
+    assert not np.all(layer.value.weight_grad == 0)
+    assert not np.all(layer.out.weight_grad == 0)
+
+
+def test_key_bias_gets_no_blame_for_any_number_of_tokens():
+    """In float64 with sharpened query and key tables, key.bias_grad is 0 within 1e-9 for texts of 1, 2, 4 and 7 tokens."""
+    layer = Attention(D, np.random.default_rng(0))
+    sharpen(layer)
+    to_float64(layer)
+    rng = np.random.default_rng(1)
+    for T in (1, 2, 4, 7):
+        x = rng.standard_normal((2, T, D))
+        grad = rng.standard_normal((2, T, D))
+        layer.forward(x)
+        layer.backward(grad)
+        np.testing.assert_allclose(layer.key.bias_grad, 0, rtol=0, atol=1e-9)
+
+
+def test_query_value_and_out_biases_get_blame_with_four_tokens():
+    """With standard normal tables, x and grad of 2 texts of 4 tokens, query.bias_grad, value.bias_grad and out.bias_grad are not all 0."""
+    layer = Attention(D, np.random.default_rng(0))
+    rng = np.random.default_rng(1)
+    for obj, name in layer.parameters():
+        setattr(obj, name, rng.standard_normal(getattr(obj, name).shape))
+    x = rng.standard_normal((2, 4, D))
+    grad = rng.standard_normal((2, 4, D))
+    layer.forward(x)
+    layer.backward(grad)
+    assert np.any(layer.query.bias_grad != 0)
+    assert np.any(layer.value.bias_grad != 0)
+    assert np.any(layer.out.bias_grad != 0)
+
+
+def test_a_small_step_against_the_blame_lowers_the_loss():
+    """With L equal to (forward(x) * R).sum() in float64, taking 1e-3 times the kept blame away from each of the eight tables makes L smaller."""
+    rng = np.random.default_rng(12)
+    layer = Attention(3, rng)
+    for obj, name in layer.parameters():
+        setattr(obj, name, rng.standard_normal(getattr(obj, name).shape))
+    x = rng.standard_normal((2, 4, 3))
+    R = rng.standard_normal((2, 4, 3))
+    layer.forward(x)
+    layer.backward(R)
+    kept = [g.copy() for g in kept_blame(layer)]
+    before = (layer.forward(x) * R).sum()
+    for (obj, name), g in zip(layer.parameters(), kept):
+        setattr(obj, name, getattr(obj, name) - 1e-3 * g)
+    after = (layer.forward(x) * R).sum()
+    assert after < before
