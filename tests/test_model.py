@@ -1,4 +1,4 @@
-"""Tests for the GPT model: config defaults, table shapes, the embedding start, forward through the embedding, attention, MLP and unembedding, position rules, and generate."""
+"""Tests for the GPT model: config defaults, table shapes, the embedding start, the position table, forward through the embedding and positions, attention, MLP and unembedding, position rules, and generate."""
 
 import math
 
@@ -25,9 +25,11 @@ def project(vec, table, bias):
     return result
 
 
-def numpy_logits(model, ids, use_attention=True):
-    """Logits worked out in numpy: embedding, attention text by text if asked, the MLP, then unembedding."""
+def numpy_logits(model, ids, use_attention=True, use_positions=True):
+    """Logits worked out in numpy: embedding plus position rows if asked, attention text by text if asked, the MLP, then unembedding."""
     x = model.embedding.weight[ids]
+    if use_positions:
+        x = x + model.position.weight[:ids.shape[1]]
     if use_attention:
         att = model.attention
         mask = np.tri(ids.shape[1], dtype=bool)
@@ -66,7 +68,7 @@ def small_generate_model():
 
 
 def test_config_defaults_and_override():
-    """d_model defaults to 64 and context to 128; explicit values are kept and set the table sizes, the MLP and attention included."""
+    """d_model defaults to 64 and context to 128; explicit values are kept and set the table sizes, the position table, the MLP and attention included."""
     assert Config(vocab_size=VOCAB).d_model == 64
     assert Config(vocab_size=VOCAB).context == 128
     small = Config(vocab_size=VOCAB, d_model=16, context=32)
@@ -75,6 +77,7 @@ def test_config_defaults_and_override():
     model = GPT(small, np.random.default_rng(0))
     assert model.context == 32
     assert model.embedding.weight.shape == (VOCAB, 16)
+    assert model.position.weight.shape == (32, 16)
     assert model.unembedding.weight.shape == (16, VOCAB)
     assert model.mlp.hidden.weight.shape == (16, 64)
     assert model.mlp.out.weight.shape == (64, 16)
@@ -83,9 +86,11 @@ def test_config_defaults_and_override():
 
 
 def test_table_shapes_for_default_config():
-    """embedding.weight is (87, 64); unembedding is (64, 87) and (87,); the MLP hidden layer is (64, 256) and (256,), its out layer (256, 64) and (64,); the eight attention tables are (64, 64) and (64,), and all tables hold 60,951 numbers."""
+    """embedding.weight is (87, 64); position.weight is (128, 64) float32; unembedding is (64, 87) and (87,); the MLP hidden layer is (64, 256) and (256,), its out layer (256, 64) and (64,); the eight attention tables are (64, 64) and (64,), and all tables hold 69,143 numbers."""
     model = GPT(Config(vocab_size=VOCAB), np.random.default_rng(0))
     assert model.embedding.weight.shape == (VOCAB, D)
+    assert model.position.weight.shape == (128, D)
+    assert model.position.weight.dtype == np.float32
     assert model.unembedding.weight.shape == (D, VOCAB)
     assert model.unembedding.bias.shape == (VOCAB,)
     assert model.mlp.hidden.weight.shape == (64, 256)
@@ -95,7 +100,7 @@ def test_table_shapes_for_default_config():
     for part in (model.attention.query, model.attention.key, model.attention.value, model.attention.out):
         assert part.weight.shape == (64, 64)
         assert part.bias.shape == (64,)
-    assert sum(getattr(layer, name).size for layer, name in model.parameters()) == 60951
+    assert sum(getattr(layer, name).size for layer, name in model.parameters()) == 69143
 
 
 def test_embedding_table_matches_a_plain_embedding():
@@ -106,7 +111,7 @@ def test_embedding_table_matches_a_plain_embedding():
 
 
 def test_forward_shape_and_formula():
-    """Logits for (2, 5) ids are (2, 5, 87) float32 and equal the embedding, then attention, then the MLP, then unembedding, all worked out in numpy."""
+    """Logits for (2, 5) ids are (2, 5, 87) float32 and equal the embedding plus position rows, then attention, then the MLP, then unembedding, all worked out in numpy."""
     model = GPT(Config(vocab_size=VOCAB), np.random.default_rng(0))
     ids = np.array([[1, 4, 86, 0, 7], [3, 3, 50, 12, 9]], dtype=np.uint16)
     logits = model.forward(ids)
@@ -116,13 +121,14 @@ def test_forward_shape_and_formula():
 
 
 def test_forward_matches_a_plain_loop_on_a_tiny_float64_model():
-    """On a float64 model with vocab 7 and d_model 3 (12 neurons), forward equals a plain loop with attention and the MLP, some neurons fire while others stay silent, and attention does not just share evenly."""
+    """On a float64 model with vocab 7, d_model 3 and context 5 (12 neurons), forward equals a plain loop that adds position rows, then runs attention and the MLP; some neurons fire while others stay silent, and attention does not just share evenly."""
     rng = np.random.default_rng(11)
-    model = GPT(Config(vocab_size=7, d_model=3), rng)
+    model = GPT(Config(vocab_size=7, d_model=3, context=5), rng)
     for layer, name in model.parameters():
         setattr(layer, name, rng.standard_normal(getattr(layer, name).shape))
     ids = np.array([[1, 4, 1, 6, 0], [2, 2, 5, 3, 4]])
     table = model.embedding.weight
+    position = model.position.weight
     att = model.attention
     w1, b1 = model.mlp.hidden.weight, model.mlp.hidden.bias
     w2, b2 = model.mlp.out.weight, model.mlp.out.bias
@@ -130,7 +136,7 @@ def test_forward_matches_a_plain_loop_on_a_tiny_float64_model():
     expected = np.zeros((2, 5, 7))
     fired, silent, uneven = 0, 0, False
     for b in range(2):
-        xs = [table[ids[b, t]] for t in range(5)]
+        xs = [[table[ids[b, t]][i] + position[t][i] for i in range(3)] for t in range(5)]
         qs = [project(x, att.query.weight, att.query.bias) for x in xs]
         ks = [project(x, att.key.weight, att.key.bias) for x in xs]
         vs = [project(x, att.value.weight, att.value.bias) for x in xs]
@@ -158,7 +164,7 @@ def test_forward_matches_a_plain_loop_on_a_tiny_float64_model():
 
 
 def test_attention_adds_to_the_vector_and_does_not_replace_it():
-    """With attention on, the logits differ from the formula without it; with attention.out set to 0 they equal that formula."""
+    """With attention on, the logits differ from the formula without it (position rows in both); with attention.out set to 0 they equal that formula."""
     model = GPT(Config(vocab_size=VOCAB), np.random.default_rng(0))
     ids = np.array([[1, 4, 86, 0, 7], [3, 3, 50, 12, 9]], dtype=np.uint16)
     without = numpy_logits(model, ids, use_attention=False)
@@ -169,25 +175,27 @@ def test_attention_adds_to_the_vector_and_does_not_replace_it():
 
 
 def test_with_attention_and_mlp_switched_off_the_logits_are_plain():
-    """With attention.out and mlp.out (weight and bias) all set to 0, the logits equal the plain embedding then unembedding formula."""
+    """With attention.out and mlp.out (weight and bias) all set to 0, the logits equal the plain embedding plus position rows, then unembedding formula."""
     model = GPT(Config(vocab_size=VOCAB), np.random.default_rng(0))
     ids = np.array([[1, 4, 86, 0, 7], [3, 3, 50, 12, 9]], dtype=np.uint16)
-    plain = model.embedding.weight[ids] @ model.unembedding.weight + model.unembedding.bias
+    plain = (model.embedding.weight[ids] + model.position.weight[:5]) @ model.unembedding.weight + model.unembedding.bias
     for layer in (model.attention.out, model.mlp.out):
         layer.weight[...] = 0
         layer.bias[...] = 0
     np.testing.assert_allclose(model.forward(ids), plain, rtol=1e-5, atol=1e-7)
 
 
-def test_model_tables_are_made_in_order_embedding_unembedding_mlp_then_attention():
-    """GPT(Config(vocab_size=87)) from default_rng(0) has the same tables as Embedding, Linear, MLP and Attention made in that order from one default_rng(0)."""
+def test_model_tables_are_made_in_order_embedding_unembedding_mlp_then_attention_then_position():
+    """GPT(Config(vocab_size=87)) from default_rng(0) has the same tables as Embedding, Linear, MLP, Attention and a 128-row position Embedding made in that order from one default_rng(0)."""
     model = GPT(Config(vocab_size=VOCAB), np.random.default_rng(0))
     rng = np.random.default_rng(0)
     embedding = Embedding(VOCAB, D, rng)
     unembedding = Linear(D, VOCAB, rng)
     mlp = MLP(D, rng)
     attention = Attention(D, rng)
+    position = Embedding(128, D, rng)
     np.testing.assert_array_equal(model.embedding.weight, embedding.weight)
+    np.testing.assert_array_equal(model.position.weight, position.weight)
     np.testing.assert_array_equal(model.unembedding.weight, unembedding.weight)
     np.testing.assert_array_equal(model.unembedding.bias, unembedding.bias)
     np.testing.assert_array_equal(model.mlp.hidden.weight, mlp.hidden.weight)
@@ -202,6 +210,43 @@ def test_model_tables_are_made_in_order_embedding_unembedding_mlp_then_attention
     ):
         np.testing.assert_array_equal(part.weight, want.weight)
         np.testing.assert_array_equal(part.bias, want.bias)
+
+
+def test_positions_are_added_and_do_not_replace_the_embedding():
+    """With the position rows in, the logits differ from the formula without them; with the position table set to 0 they equal it."""
+    model = GPT(Config(vocab_size=VOCAB), np.random.default_rng(0))
+    ids = np.array([[1, 4, 86, 0, 7], [3, 3, 50, 12, 9]], dtype=np.uint16)
+    without = numpy_logits(model, ids, use_positions=False)
+    assert not np.allclose(model.forward(ids), without, rtol=1e-5, atol=1e-7)
+    model.position.weight[...] = 0
+    np.testing.assert_allclose(model.forward(ids), without, rtol=1e-5, atol=1e-7)
+
+
+def test_the_same_token_at_two_places_gives_different_logits():
+    """With attention and the MLP switched off, the token 5 at places 0 and 2 gives logits that differ by the position rows through the unembedding."""
+    model = small_model()
+    for layer in (model.attention.out, model.mlp.out):
+        layer.weight[...] = 0
+        layer.bias[...] = 0
+    logits = model.forward(np.array([[5, 5, 5, 5]]))
+    gap = logits[0, 0] - logits[0, 2]
+    assert np.abs(gap).max() > 1e-3
+    expected = (model.position.weight[0] - model.position.weight[2]) @ model.unembedding.weight
+    np.testing.assert_allclose(gap, expected, rtol=0, atol=1e-12)
+
+
+def test_position_rows_beyond_the_text_are_not_used():
+    """With a text of 6 tokens, adding 1 to position rows 6 and later changes no logit; adding 1 to row 3 leaves places 0 to 2 the same and changes place 3."""
+    model = small_model()
+    ids = np.array([[5, 2, 5, 7, 1, 5]])
+    base = model.forward(ids)
+    model.position.weight[6:] += 1
+    np.testing.assert_allclose(model.forward(ids), base, rtol=0, atol=1e-12)
+    base = model.forward(ids)
+    model.position.weight[3] += 1
+    out = model.forward(ids)
+    np.testing.assert_allclose(out[:, :3], base[:, :3], rtol=0, atol=1e-12)
+    assert np.abs(out[0, 3] - base[0, 3]).max() > 1e-3
 
 
 def test_a_later_token_changes_nothing_before_it():

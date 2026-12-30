@@ -134,20 +134,20 @@ def test_embedding_backward_sums_shares_per_token():
         assert np.all(w[row] == 0)
 
 
-def test_model_backward_matches_finite_differences_on_all_184_numbers():
-    """For a tiny float64 GPT (vocab 7, d_model 3) with all fifteen tables random and a batch with repeated tokens, every one of the 184 stored gradients equals its central difference within 1e-7, with some neurons firing and some silent, and attention doing something."""
+def test_model_backward_matches_finite_differences_on_all_202_numbers():
+    """For a tiny float64 GPT (vocab 7, d_model 3, context 6) with all sixteen tables random and a batch with repeated tokens, every one of the 202 stored gradients equals its central difference within 1e-7, with some neurons firing and some silent, and attention doing something. The place no text reaches gets a zero position gradient."""
     rng = np.random.default_rng(6)
-    model = GPT(Config(vocab_size=7, d_model=3), rng)
+    model = GPT(Config(vocab_size=7, d_model=3, context=6), rng)
     for layer, name in model.parameters():
         setattr(layer, name, rng.standard_normal(getattr(layer, name).shape))
-    assert sum(getattr(layer, name).size for layer, name in model.parameters()) == 184
+    assert sum(getattr(layer, name).size for layer, name in model.parameters()) == 202
     ids = rng.integers(0, 7, size=(2, 5))
     targets = rng.integers(0, 7, size=(2, 5))
 
     def loss():
         return CrossEntropyLoss().forward(model.forward(ids), targets)
 
-    x = model.embedding.weight[ids]
+    x = model.embedding.weight[ids] + model.position.weight[:5]
     x = x + model.attention.forward(x)
     assert np.any(np.abs(model.attention.shares[:, 4, :] - 0.2) > 0.05)
     pre = x @ model.mlp.hidden.weight + model.mlp.hidden.bias
@@ -157,10 +157,33 @@ def test_model_backward_matches_finite_differences_on_all_184_numbers():
     for layer, name in model.parameters():
         stored = getattr(layer, name + "_grad")
         np.testing.assert_allclose(stored, central_difference(loss, getattr(layer, name)), rtol=0, atol=1e-7)
+    assert np.all(model.position.weight_grad[5] == 0)
+    assert np.any(model.position.weight_grad[2] != 0)
+
+
+def test_position_gradient_is_the_sum_over_the_texts():
+    """Three copies of one text give the same position and embedding gradients as that one text alone. The loss averages over all predictions, so each copy gives a third of the total."""
+    cfg = Config(vocab_size=7, d_model=3, context=6)
+
+    def fresh_model():
+        model = GPT(cfg, np.random.default_rng(13))
+        table_rng = np.random.default_rng(14)
+        for layer, name in model.parameters():
+            setattr(layer, name, table_rng.standard_normal(getattr(layer, name).shape))
+        return model
+
+    ids = np.tile(np.random.default_rng(15).integers(0, 7, size=(1, 4)), (3, 1))
+    targets = np.tile(np.random.default_rng(16).integers(0, 7, size=(1, 4)), (3, 1))
+    model_3 = fresh_model()
+    _backward(model_3, ids, targets)
+    model_1 = fresh_model()
+    _backward(model_1, ids[:1], targets[:1])
+    np.testing.assert_allclose(model_3.position.weight_grad, model_1.position.weight_grad, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(model_3.embedding.weight_grad, model_1.embedding.weight_grad, rtol=0, atol=1e-12)
 
 
 def test_model_backward_overwrites_previous_gradients():
-    """After backward on batch A then batch B, each of the fifteen gradients equals that of a fresh, identically seeded model that only saw batch B."""
+    """After backward on batch A then batch B, each of the sixteen gradients equals that of a fresh, identically seeded model that only saw batch B."""
     cfg = Config(vocab_size=11, d_model=4)
     rng = np.random.default_rng(7)
     ids_a, targets_a = rng.integers(0, 11, size=(2, 5)), rng.integers(0, 11, size=(2, 5))
@@ -175,7 +198,7 @@ def test_model_backward_overwrites_previous_gradients():
 
 
 def test_default_float32_model_gradients_have_right_dtype_and_step_lowers_loss():
-    """For the default float32 GPT (vocab 87, seed 0), all fifteen gradients are float32 with their table's shape, and one step of size 1 lowers the loss on the same batch."""
+    """For the default float32 GPT (vocab 87, seed 0), all sixteen gradients are float32 with their table's shape, and one step of size 1 lowers the loss on the same batch."""
     rng = np.random.default_rng(8)
     model = GPT(Config(vocab_size=87, d_model=16), np.random.default_rng(0))
     ids = rng.integers(0, 87, size=(4, 16))
@@ -193,7 +216,7 @@ def test_default_float32_model_gradients_have_right_dtype_and_step_lowers_loss()
 
 
 def test_backward_leaves_weights_inputs_and_logits_unchanged():
-    """backward does not change the fifteen tables, ids, targets, logits, or the grad it was given."""
+    """backward does not change the sixteen tables, ids, targets, logits, or the grad it was given."""
     rng = np.random.default_rng(9)
     model = GPT(Config(vocab_size=13, d_model=5), rng)
     ids = rng.integers(0, 13, size=(2, 6))

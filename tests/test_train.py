@@ -412,9 +412,9 @@ def test_check_memory_counts_the_context_when_it_is_the_widest(monkeypatch):
 
 
 def test_run_name_and_checkpoints_folder_have_the_agreed_values():
-    """RUN is 'attention', a non-empty string with no slash, and CHECKPOINTS is the folder Path('checkpoints'). Each kept run has its own name, so a new one does not write over an older one."""
+    """RUN is 'position', a non-empty string with no slash, and CHECKPOINTS is the folder Path('checkpoints'). Each kept run has its own name, so a new one does not write over an older one."""
     assert isinstance(train.RUN, str) and train.RUN
-    assert train.RUN == "attention"
+    assert train.RUN == "position"
     assert "/" not in train.RUN
     assert train.CHECKPOINTS == Path("checkpoints")
 
@@ -423,6 +423,11 @@ def test_max_run_gb_is_half_a_gigabyte_and_seed_is_zero():
     """MAX_RUN_GB is 0.5 and SEED is 0."""
     assert train.MAX_RUN_GB == 0.5
     assert train.SEED == 0
+
+
+def test_max_norm_is_one():
+    """MAX_NORM, the cap on the length of a step, is 1.0."""
+    assert train.MAX_NORM == 1.0
 
 
 def short_fit(monkeypatch, moments=(0, 3, 7), gauge=60):
@@ -586,3 +591,52 @@ def test_fit_prints_a_header_and_one_line_per_moment(monkeypatch, capsys):
     train.fit(make_model(), train_ids, valid_ids, np.random.default_rng(34))
     lines = capsys.readouterr().out.strip().splitlines()
     assert len(lines) == 1 + 3
+
+
+def move_length(row_a, row_b):
+    """The length of the change in all the tables between two rows of fit."""
+    total = 0.0
+    for a, b in zip(row_a[3:], row_b[3:]):
+        total += float(np.sum((a.astype(np.float64) - b.astype(np.float64)) ** 2))
+    return math.sqrt(total)
+
+
+def test_fit_caps_the_length_of_every_step(monkeypatch):
+    """With rate 1.0 and MAX_NORM 1e-3, one step moves the tables by at most 1e-3, and five steps by at most 5e-3."""
+    short_fit(monkeypatch, moments=(0, 1, 5))
+    monkeypatch.setattr(train, "LEARNING_RATE", 1.0)
+    monkeypatch.setattr(train, "MAX_NORM", 1e-3)
+    train_ids, valid_ids = long_texts()
+    rows = train.fit(make_model(), train_ids, valid_ids, np.random.default_rng(40))
+    allowance = 1 + 1e-3
+    assert 0 < move_length(rows[0], rows[1]) <= 1.0 * 1e-3 * allowance
+    assert 0 < move_length(rows[0], rows[2]) <= 5 * 1e-3 * allowance
+
+
+def test_fit_without_a_cap_takes_longer_steps(monkeypatch):
+    """With MAX_NORM infinity and the same seed, the first step moves the tables by more than 1e-3."""
+    short_fit(monkeypatch, moments=(0, 1, 5))
+    monkeypatch.setattr(train, "LEARNING_RATE", 1.0)
+    monkeypatch.setattr(train, "MAX_NORM", float("inf"))
+    train_ids, valid_ids = long_texts()
+    rows = train.fit(make_model(), train_ids, valid_ids, np.random.default_rng(40))
+    assert move_length(rows[0], rows[1]) > 1e-3
+
+
+def test_fit_calls_the_cap_once_per_step_with_max_norm(monkeypatch):
+    """fit calls clip_grad_norm once per step, 5 times for MOMENTS (0, 1, 5), each time with MAX_NORM as set."""
+    short_fit(monkeypatch, moments=(0, 1, 5))
+    monkeypatch.setattr(train, "MAX_NORM", 0.37)
+    seen = []
+
+    def recorder(parameters, max_norm):
+        """Record max_norm, check every pair has its gradient array, and change nothing."""
+        for layer, name in parameters:
+            assert isinstance(getattr(layer, name + "_grad"), np.ndarray)
+        seen.append(max_norm)
+        return 0.0
+
+    monkeypatch.setattr(train, "clip_grad_norm", recorder)
+    train_ids, valid_ids = long_texts()
+    train.fit(make_model(), train_ids, valid_ids, np.random.default_rng(42))
+    assert seen == [0.37] * 5

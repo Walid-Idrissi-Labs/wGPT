@@ -1,4 +1,4 @@
-"""Tests for SGD: the parameter list, in-place steps on plain and real arrays, learning rate 0, newest gradients, and downhill training."""
+"""Tests for SGD: the parameter list, in-place steps on plain and real arrays, learning rate 0, newest gradients, downhill training, and the cap on the length of a step (clip_grad_norm)."""
 
 import types
 
@@ -6,7 +6,7 @@ import numpy as np
 
 from wgpt.loss import CrossEntropyLoss
 from wgpt.model import GPT, Config
-from wgpt.optimizer import SGD
+from wgpt.optimizer import SGD, clip_grad_norm
 
 
 def train_round(model, criterion, optimizer, ids, targets):
@@ -23,17 +23,18 @@ def loss_of(model, criterion, ids, targets):
 
 
 def numbers(model):
-    """Copies of the fifteen arrays the optimizer is meant to move."""
+    """Copies of the sixteen arrays the optimizer is meant to move."""
     return [getattr(layer, name).copy() for layer, name in model.parameters()]
 
 
-def test_parameters_lists_fifteen_pairs_in_order():
-    """model.parameters() gives exactly fifteen pairs: embedding weight, attention query, key, value and out weight and bias, MLP hidden weight and bias, MLP out weight and bias, unembedding weight and bias, in that order."""
+def test_parameters_lists_sixteen_pairs_in_order():
+    """model.parameters() gives exactly sixteen pairs: embedding weight, position weight, attention query, key, value and out weight and bias, MLP hidden weight and bias, MLP out weight and bias, unembedding weight and bias, in that order."""
     model = GPT(Config(vocab_size=87, d_model=16), np.random.default_rng(0))
     pairs = model.parameters()
-    assert len(pairs) == 15
+    assert len(pairs) == 16
     expected = [
         (model.embedding, "weight"),
+        (model.position, "weight"),
         (model.attention.query, "weight"),
         (model.attention.query, "bias"),
         (model.attention.key, "weight"),
@@ -67,7 +68,7 @@ def test_step_moves_a_plain_array_in_place():
 
 
 def test_real_model_moves_by_rate_times_gradient_in_place():
-    """After one round with rate 0.5, each of the fifteen float32 arrays is its old value minus 0.5 times its gradient, in the same object."""
+    """After one round with rate 0.5, each of the sixteen float32 arrays is its old value minus 0.5 times its gradient, in the same object."""
     model = GPT(Config(vocab_size=87, d_model=16), np.random.default_rng(0))
     criterion = CrossEntropyLoss()
     optimizer = SGD(model.parameters(), 0.5)
@@ -89,7 +90,7 @@ def test_real_model_moves_by_rate_times_gradient_in_place():
 
 
 def test_learning_rate_zero_changes_nothing():
-    """With learning rate 0, a step leaves all fifteen arrays exactly as they were."""
+    """With learning rate 0, a step leaves all sixteen arrays exactly as they were."""
     model = GPT(Config(vocab_size=87, d_model=16), np.random.default_rng(0))
     criterion = CrossEntropyLoss()
     optimizer = SGD(model.parameters(), 0.0)
@@ -167,3 +168,129 @@ def test_many_steps_halve_the_loss_and_stay_finite():
     assert end < start / 2
     for layer, name in model.parameters():
         assert np.isfinite(getattr(layer, name)).all()
+
+
+def test_clip_grad_norm_caps_the_worked_example():
+    """Two holders with gradients [3, 0] and [[0], [4]] have length 5. With cap 1 both shrink in place to length 1, the first call returns 5.0, and a second call returns 1.0 and changes nothing more."""
+    w = types.SimpleNamespace(w=np.array([1.0, 2.0]), w_grad=np.array([3.0, 0.0]))
+    v = types.SimpleNamespace(v=np.array([[1.0], [2.0]]), v_grad=np.array([[0.0], [4.0]]))
+    w_grad_before = w.w_grad
+    v_grad_before = v.v_grad
+    result = clip_grad_norm([(w, "w"), (v, "v")], 1.0)
+    assert result == 5.0
+    assert w.w_grad is w_grad_before
+    assert v.v_grad is v_grad_before
+    np.testing.assert_allclose(w.w_grad, [0.6, 0.0], rtol=1e-6)
+    np.testing.assert_allclose(v.v_grad, [[0.0], [0.8]], rtol=1e-6)
+    again = clip_grad_norm([(w, "w"), (v, "v")], 1.0)
+    assert abs(again - 1.0) < 1e-6
+    np.testing.assert_allclose(w.w_grad, [0.6, 0.0], rtol=1e-6)
+    np.testing.assert_allclose(v.v_grad, [[0.0], [0.8]], rtol=1e-6)
+
+
+def test_clip_grad_norm_leaves_a_short_gradient_alone():
+    """A gradient of length 0.5 under a cap of 1 is left exactly as it was, and the function returns 0.5."""
+    holder = types.SimpleNamespace(w=np.array([1.0, 2.0]), w_grad=np.array([0.3, 0.4]))
+    before = holder.w_grad.copy()
+    result = clip_grad_norm([(holder, "w")], 1.0)
+    assert abs(result - 0.5) < 1e-7
+    np.testing.assert_array_equal(holder.w_grad, before)
+
+
+def test_clip_grad_norm_leaves_a_gradient_exactly_at_the_cap_alone():
+    """A gradient of length 5 under a cap of 5 is left exactly as it was, and the function returns 5.0."""
+    holder = types.SimpleNamespace(w=np.array([1.0, 2.0]), w_grad=np.array([3.0, 4.0]))
+    result = clip_grad_norm([(holder, "w")], 5.0)
+    assert result == 5.0
+    np.testing.assert_array_equal(holder.w_grad, [3.0, 4.0])
+
+
+def test_clip_grad_norm_shortens_a_gradient_just_over_the_cap():
+    """A gradient of length 1.5 under a cap of 1 is shortened to length 1: [0.9, 1.2] becomes [0.6, 0.8], and the function returns 1.5."""
+    holder = types.SimpleNamespace(w=np.array([1.0, 2.0]), w_grad=np.array([0.9, 1.2]))
+    result = clip_grad_norm([(holder, "w")], 1.0)
+    assert abs(result - 1.5) < 1e-12
+    np.testing.assert_allclose(holder.w_grad, [0.6, 0.8], rtol=1e-12)
+
+
+def test_clip_grad_norm_keeps_the_direction():
+    """Three random float64 gradients of different shapes, capped below their length: each one is its old value times the same factor, and the new length is the cap."""
+    rng = np.random.default_rng(7)
+    holders = [
+        types.SimpleNamespace(p=np.zeros(3), p_grad=rng.normal(size=3)),
+        types.SimpleNamespace(p=np.zeros((2, 4)), p_grad=rng.normal(size=(2, 4))),
+        types.SimpleNamespace(p=np.zeros((5, 1, 2)), p_grad=rng.normal(size=(5, 1, 2))),
+    ]
+    pairs = [(holder, "p") for holder in holders]
+    old = [holder.p_grad.copy() for holder in holders]
+    length = np.sqrt(sum(float(np.sum(g ** 2)) for g in old))
+    max_norm = 1.0
+    assert max_norm < length
+    result = clip_grad_norm(pairs, max_norm)
+    factor = max_norm / length
+    np.testing.assert_allclose(result, length, rtol=1e-12)
+    for holder, g in zip(holders, old):
+        np.testing.assert_allclose(holder.p_grad, g * factor, rtol=1e-12)
+    new_length = np.sqrt(sum(float(np.sum(holder.p_grad ** 2)) for holder in holders))
+    np.testing.assert_allclose(new_length, max_norm, rtol=1e-12)
+
+
+def test_clip_grad_norm_keeps_float32_and_leaves_tables_alone():
+    """On the real model after one round, a cap of 0.001 shrinks the gradients to that length. Every gradient stays float32 with its table's shape, and the tables themselves do not change."""
+    model = GPT(Config(vocab_size=87, d_model=16), np.random.default_rng(0))
+    criterion = CrossEntropyLoss()
+    rng = np.random.default_rng(8)
+    ids = rng.integers(0, 87, size=(4, 16))
+    targets = rng.integers(0, 87, size=(4, 16))
+    logits = model.forward(ids)
+    criterion.forward(logits, targets)
+    model.backward(criterion.backward())
+    tables_before = numbers(model)
+    result = clip_grad_norm(model.parameters(), 1e-3)
+    assert result > 1e-3
+    for (layer, name), table in zip(model.parameters(), tables_before):
+        grad = getattr(layer, name + "_grad")
+        assert grad.dtype == np.float32
+        assert grad.shape == getattr(layer, name).shape
+        np.testing.assert_array_equal(getattr(layer, name), table)
+    new_length = np.sqrt(sum(
+        float(np.sum(getattr(layer, name + "_grad").astype(np.float64) ** 2))
+        for layer, name in model.parameters()
+    ))
+    np.testing.assert_allclose(new_length, 1e-3, rtol=1e-4)
+
+
+def test_clip_grad_norm_on_zero_gradients_returns_zero():
+    """All-zero gradients have length 0. The function returns 0.0, and the arrays stay all zeros with no NaN."""
+    holder = types.SimpleNamespace(w=np.array([1.0, 2.0]), w_grad=np.zeros(2))
+    result = clip_grad_norm([(holder, "w")], 1.0)
+    assert result == 0.0
+    np.testing.assert_array_equal(holder.w_grad, [0.0, 0.0])
+
+
+def test_clip_grad_norm_with_infinite_cap_changes_nothing():
+    """With max_norm infinity, a long gradient is left exactly as it was, whatever its length."""
+    holder = types.SimpleNamespace(w=np.zeros(3), w_grad=np.array([30.0, -40.0, 100.0]))
+    result = clip_grad_norm([(holder, "w")], float("inf"))
+    assert result > 0
+    np.testing.assert_array_equal(holder.w_grad, [30.0, -40.0, 100.0])
+
+
+def test_capped_step_moves_the_tables_by_at_most_rate_times_cap():
+    """On the real model after one round, clipping to 0.01 and then one step with rate 0.5 moves all tables together by at most 0.005 in length, and by more than 0."""
+    model = GPT(Config(vocab_size=87, d_model=16), np.random.default_rng(0))
+    criterion = CrossEntropyLoss()
+    rng = np.random.default_rng(9)
+    ids = rng.integers(0, 87, size=(4, 16))
+    targets = rng.integers(0, 87, size=(4, 16))
+    logits = model.forward(ids)
+    criterion.forward(logits, targets)
+    model.backward(criterion.backward())
+    before = numbers(model)
+    clip_grad_norm(model.parameters(), 0.01)
+    SGD(model.parameters(), 0.5).step()
+    moved = np.sqrt(sum(
+        float(np.sum((getattr(layer, name).astype(np.float64) - old.astype(np.float64)) ** 2))
+        for (layer, name), old in zip(model.parameters(), before)
+    ))
+    assert 0 < moved <= 0.5 * 0.01 * (1 + 1e-4)

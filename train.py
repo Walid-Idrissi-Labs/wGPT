@@ -12,16 +12,17 @@ import numpy as np
 from prepare import DATA
 from wgpt.loss import CrossEntropyLoss
 from wgpt.model import GPT, Config
-from wgpt.optimizer import SGD
+from wgpt.optimizer import SGD, clip_grad_norm
 from wgpt.tokenizer import Tokenizer
 
 BATCH_SIZE = 64                             # pieces of text in one step
 CONTEXT = 128                               # tokens in one piece
-LEARNING_RATE = 1.0                         # the size of a step. Larger steps learn faster, but one that overshoots makes the next overshoot more, and the model is lost: at 1.5 from one random start in three, at 3 within thirty steps
-# after how many steps we look at the model and keep a copy of it: often at first, where it changes fastest. The last one ends the run
-MOMENTS = (0, 1, 2, 3, 6, 10, 18, 32, 56, 100, 178, 316, 562, 1_000, 1_778, 3_162, 5_623, 10_000)
+LEARNING_RATE = 1.25                        # the size of a step. Tried for 10,000 steps from three random starts each: 1, 1.1, 1.25 and 1.35 end within luck of each other, 1.25 lowest on average. Larger steps learn sooner and make a rougher run
+MAX_NORM = 1.0                              # the cap on a step: a blame longer than this, all tables together, is shortened to it. Without the cap this model was lost from one random start in three. GPT-3 was trained with the same cap
+# after how many steps we look at the model and keep a copy of it: often at first, where it changes fastest. The last one ends the run: 50,000 steps, because this model keeps learning long after 10,000
+MOMENTS = (0, 1, 2, 3, 6, 10, 18, 32, 56, 100, 178, 316, 562, 1_000, 1_778, 3_162, 5_623, 10_000, 17_783, 31_623, 50_000)
 SEED = 0                                    # the same seed gives the same run
-RUN = "attention"                           # the name of this run. Its file stays when a later model is trained under another name
+RUN = "position"                            # the name of this run. Its file stays when a later model is trained under another name
 CHECKPOINTS = Path("checkpoints")           # where runs are kept
 MAX_RUN_GB = 0.5                            # a run that would take more memory than this is not started
 
@@ -73,6 +74,7 @@ def fit(model, train, valid, rng):
             x, y = get_batch(train, BATCH_SIZE, CONTEXT, rng)              # fresh text at every step
             loss.forward(model.forward(x), y)                              # how wrong the model is about it
             model.backward(loss.backward())                                # the blame on every number
+            clip_grad_norm(model.parameters(), MAX_NORM)                   # a blame that is too long is shortened, so that one bad step cannot make the next one worse
             optimizer.step()                                               # every number moves a little
             step += 1
             if step % 250 == 0 and memory_gauge() < 46:                    # about every eight seconds: is the Mac getting short of memory?
