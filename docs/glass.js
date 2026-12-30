@@ -41,13 +41,21 @@ const HOLDS = {
     return { rows: 1, cols: ids.length, colour: (r, c) => rgb(LAMP.map((v) => Math.round(v * (0.15 + 0.85 * ids[c] / most)))) };
   },
   // the tables and the grids, the same way round as in their views
-  embedding: (data, nth, shown) => shown === "blame" ? blameOn(blame().rows, 4, 3) : numbersIn(shown === "copy" ? practice.model.table : data.table, data.scale),
-  // nth: which of the sheets, from the left. The second holds the vectors once the MLP has added to them
-  vectors(data, nth) {
-    const { table, scale } = sheet(nth);
-    return numbersOf(table[0].length, table.length, scale, (r, c) => table[c][r]);
+  embedding: (data, nth, shown) => shown === "blame" ? blameOn(blame().embedding.table, 4, 3) : numbersIn(shown === "copy" ? practice.model.embedding.table : data.table, data.scale),
+  position: (data, nth, shown) => shown === "blame" ? blameOn(blame().position.table, 8, 3) : numbersIn(shown === "copy" ? practice.model.position.table : data.table, placeScale()),
+  // The example as a line of letters, and over it where each token looks: an arch of light from every token it takes something from. Those of the picked token are the brightest. For backprop the arches are
+  // the blame on these looks, of all tokens alike: red where looking more would lower the loss, blue where looking less would.
+  attention(data, nth, shown) {
+    const ids = exampleIds();
+    if (shown === "blame") { const { looks } = blame(), light = lightOfLook(blame().glare); return { ids, looks: looks.map((row) => row.map(light)), picked: -1, marked: true }; }
+    return { ids, looks: (shown === "copy" ? readText(ids, practice.model) : example()).map(({ shares }) => shares.map(lightOfShare)), picked: chosen };
   },
-  // The network itself, for the token on show, see thinker(). It is drawn to a scale of one to four: every fourth number of the vector that comes in, 64 of the 256 neurons, and
+  // nth: which of the sheets, from the left. The first holds the vectors as they go in, the second once attention and the MLP have added to them
+  vectors(data, nth) {
+    const table = sheet(2 * nth);
+    return numbersOf(table[0].length, table.length, reach(), (r, c) => table[c][r]);
+  },
+  // The network itself, for the picked token. It is drawn to a scale of one to four: every fourth number of the vector that comes in, 64 of the 256 neurons, and
   // every fourth number that goes out, with what the neurons add to it. A line is what one weight passes on: the number or the neuron it starts from, times the weight. A neuron
   // that stays silent has none. For backprop all of it shows blame. A number that comes in has no blame of its own, so it shows the strongest on the weights that read it.
   mlp(data, nth, shown) {
@@ -55,16 +63,16 @@ const HOLDS = {
     const neurons = Array.from({ length: 64 }, (_, k) => places()[k % 16 * ACROSS + 4 * (k >> 4) + 2]);       // every fourth column of the map in the panel, one after the other
     const between = (first, second) => [neurons.map((j) => numbers.map((c) => first(c, j))), neurons.map((j) => numbers.map((c) => second(j, c)))];
     if (shown === "blame") {
-      const { hidden, out, scale } = blame(), light = (v) => lightOf(v, scale);
+      const { mlp: { hidden, out }, scale } = blame(), light = (v) => lightOf(Math.abs(v) < 0.01 * scale ? 0 : v, scale);      // before training next to nothing gets here, and then it stays dark
       return { layers: [numbers.map((c) => light(strongest(hidden.weight[c]))), neurons.map((j) => light(hidden.bias[j])), numbers.map((c) => light(out.bias[c]))],
-        lines: between((c, j) => hidden.weight[c][j], (j, c) => out.weight[j][c]), marked: true };
+        lines: between((c, j) => hidden.weight[c][j], (j, c) => out.weight[j][c]), scale, marked: true };
     }
-    const { hidden, out } = shown === "copy" ? practice.model : MODEL, { x, got, after } = shown === "copy" ? pass(thinker(), practice.model) : passes()[thinker()];
-    const fires = (j) => Math.max(got[j], 0), most = fullLight(), [before, behind] = [0, 1].map((nth) => sheet(nth).scale);      // the scales of the two sheets of vectors beside the block
-    return { layers: [numbers.map((c) => lightOf(x[c], before)), neurons.map((j) => lightOf(fires(j), most)), numbers.map((c) => lightOf(after[c] - x[c], behind))],
+    const copy = shown === "copy", { hidden, out } = (copy ? practice.model : onShow()).mlp, { attended: x, got, after } = (copy ? readText(exampleIds(), practice.model) : example())[chosen];
+    const fires = (j) => Math.max(got[j], 0), most = fullLight(), scale = reach();
+    return { layers: [numbers.map((c) => lightOf(x[c], scale)), neurons.map((j) => lightOf(fires(j), most)), numbers.map((c) => lightOf(after[c] - x[c], scale))],
       lines: between((c, j) => (fires(j) ? x[c] * hidden.weight[c][j] : 0), (j, c) => fires(j) * out.weight[j][c]) };
   },
-  unembedding: (data, nth, shown) => shown === "blame" ? blameOn(blame().weights, 3, 3) : numbersIn(shown === "copy" ? practice.model.weight : data.weight, data.scale),
+  unembedding: (data, nth, shown) => shown === "blame" ? blameOn(blame().unembedding.weight, 3, 3) : numbersIn(shown === "copy" ? practice.model.unembedding.weight : data.weight, data.scale),
   logits: (data) => numbersOf(data.table[0].length, data.table.length, data.scale, (r, c) => data.table[c][r]),
   // A strand goes in with the colour of a score and comes out as a probability, the brighter the likelier. It stands for three
   // neighbouring tokens: the best of their scores goes in, and what comes out is the probability that it is one of them.
@@ -81,7 +89,7 @@ const HOLDS = {
   // for the next token it is the one that was drawn, for the loss and backprop the one that really came.
   probabilities(data, nth) {
     const one = active?.id === "next" ? fetched : ["loss", "backprop"].includes(active?.id) ? answer() : null, row = one ? one.chances : probabilities()[chosen];
-    const id = (one ? one.bars : row.map((_, j) => j).sort((a, b) => row[b] - row[a]))[nth];
+    const id = (one ? one.bars : ranked(row))[nth];
     return { level: row[id] / Math.max(...row), sign: glyph(id), marked: id === one?.token };
   },
   // The average surprise over the example. A strand for each surprise runs into it: as bright as it is great, full for a model with no idea.
@@ -90,12 +98,12 @@ const HOLDS = {
     const surprises = exampleIds().map((_, t) => answer(t).surprise), noIdea = Math.log(DATA.tokenizer.tokens.length);
     return { letter: (surprises.reduce((a, b) => a + b, 0) / surprises.length).toFixed(2), fed: surprises.map((s) => Math.min(1, s / noIdea)), marked: shown === "blame" };
   },
-  // its one setting: the size of a step
-  optimizer: () => ({ letter: String(stepSize) }),
+  // the size of a step: the one the visitor chose, or in the training loop the one this run was made with
+  optimizer: () => ({ letter: active?.id === "training" ? new Map(DATA.training.facts).get("step size") : String(stepSize) }),
   // The training run as a flight of stairs, one for each moment that was kept. Each is as high as the loss still was above the lowest
-  // this model can reach: 1 for the first, and 0 where nothing is left to gain.
+  // of the run: 1 for the first, and 0 where it ends.
   training({ moments }) {
-    const losses = moments.map(([, , unseen]) => unseen), lowest = Math.min(DATA.loss.levels.at(-1)[1], ...losses);
+    const losses = moments.map(([, , unseen]) => unseen), lowest = Math.min(...losses);
     return { stairs: losses.map((loss) => (loss - lowest) / (losses[0] - lowest)) };
   },
   // the token the arm has put there
@@ -135,7 +143,7 @@ function glass(held, box) {
   strands.lineWidth = 0.8;
   for (const p of [[thick, back, 0], [0, front, 0], [0, back, height]]) line(strands, at(0, back, 0), at(...p));
 
-  const draw = held.words ? drawWords : held.letter ? drawLetter : held.stairs ? drawStairs : held.layers ? drawNetwork : held.level === undefined ? drawStrands : drawBar;
+  const draw = held.words ? drawWords : held.letter ? drawLetter : held.stairs ? drawStairs : held.layers ? drawNetwork : held.looks ? drawArches : held.level === undefined ? drawStrands : drawBar;
   const move = draw(held, { ...box, wall, strands, ends });
 
   // The lights spill a little: the picture over itself, made small and then large again. That is a blur every browser has.
@@ -269,11 +277,67 @@ function drawStrands(held, { thick, height, back, front, wall, strands, ends }) 
   return shift(at(-end, 0, 0));
 }
 
+// A line of letters along the foot of the face, and over it the arches of light, see HOLDS.attention. Each sets out from a token at the back of the glass and comes down at the one that takes from it, at the
+// front. The farther apart the two stand, the higher the arch. Those without light can be seen faintly: a token may look at any token before it, and never ahead.
+function drawArches({ ids, looks, picked, marked }, { thick, height, back, front, wall, strands, ends }) {
+  const one = (front - back - 2 * wall) / ids.length, FOOT = 0.5, x0 = 0.42, x1 = thick - 0.32, y = (t) => front - wall - (t + 0.5) * one, over = height - 0.45 - FOOT;
+  const arch = (ctx, s, t) => {
+    const top = FOOT + 4 / 3 * (0.3 + (over - 0.3) * ((t - s) / (ids.length - 1)) ** 0.62), lean = 0.12 * (x1 - x0);       // a curve gets three quarters of the way to the points that pull it up
+    ctx.beginPath();
+    ctx.moveTo(...at(x0, y(s), FOOT));
+    ctx.bezierCurveTo(...at(x0 + lean, y(s), top), ...at(x1 - lean, y(t), top), ...at(x1, y(t), FOOT));
+    ctx.stroke();
+  };
+  sleeping("arches", strands, () => {
+    darken(strands, { thick, height, back, front }, 1);
+    strands.lineWidth = 0.6;
+    strands.strokeStyle = "rgba(184, 176, 255, 0.055)";
+    looks.forEach((row, t) => row.forEach((_, s) => arch(strands, s, t)));
+  });
+  ends.save();
+  ends.globalCompositeOperation = "lighter";
+  // those of the picked token last, white and with a glow, over the others, which stay violet
+  const all = looks.flatMap((row, t) => row.map((light, s) => [light, s, t])).filter(([light]) => Math.abs(light) > 0.05).sort((a, b) => (a[2] === picked) - (b[2] === picked) || Math.abs(a[0]) - Math.abs(b[0]));
+  for (const [light, s, t] of all) {
+    const mine = t === picked, much = Math.abs(light) * (mine || picked < 0 ? 1 : 0.6), colour = rgb(betweenTokens(mine ? 1 : picked < 0 ? light : 0.3 * light, marked));
+    for (const [wide, seen] of [...(mine ? [[7 * much, 0.3]] : []), [0.6 + (mine ? 2 : 1.6) * much, 1]]) {
+      ends.lineWidth = wide;
+      ends.strokeStyle = see(colour, seen * much);
+      arch(ends, s, t);
+    }
+  }
+  ends.restore();
+  ids.forEach((id, t) => write(ends, glyph(id), [thick, y(t), 0.24], [0, -1, 0], [0, 0, -1], 1.5 * one, t === picked ? "#fff" : "rgba(214, 208, 255, 0.75)", "center"));
+  return () => "";                                                          // the light stands still, and is seen as far as it has come: see sweep() in scene.js
+}
+
+// What a network or the arches look like without any light is always the same, so it is drawn once and kept.
+const asleep = {};
+function sleeping(name, ctx, draw) {
+  const { canvas } = ctx;
+  if (!asleep[name]) { draw(); asleep[name] = canvas; return; }
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(asleep[name], 0, 0, canvas.width, canvas.height);
+}
+// The middle of their glass is dark, so that the light stands out. wide: how wide the dark is for its height
+function darken(ctx, { thick, height, back, front }, wide) {
+  const tall = 0.62 * height * K, dark = ctx.createRadialGradient(0, 0, 0.35 * tall, 0, 0, tall);
+  dark.addColorStop(0, "rgba(7, 7, 14, 0.85)");
+  dark.addColorStop(1, "rgba(7, 7, 14, 0)");
+  ctx.save();
+  ctx.translate(...at(thick / 2, (back + front) / 2, height / 2));
+  ctx.scale(wide, 1);
+  ctx.beginPath();
+  ctx.arc(0, 0, tall, 0, 2 * Math.PI);
+  ctx.fillStyle = dark;
+  ctx.fill();
+  ctx.restore();
+}
+
 // The network as it is: a narrow layer of nodes for the numbers that come in, a layer of four times as many neurons, and a narrow one for the numbers that go out. Every node is
-// joined to every one of the next layer. The first picture is the network asleep, which is always the same, so it is drawn once and kept. The second lies over it and holds what is
-// awake: the nodes with light, and the lines that carry some.
-let asleep = null;
-function drawNetwork({ layers, lines }, { thick, height, back, front, strands, ends }) {
+// joined to every one of the next layer. The first picture is the network asleep. The second lies over it and holds what is awake: the nodes with light, and the lines that carry some.
+function drawNetwork({ layers, lines, scale }, { thick, height, back, front, strands, ends }) {
   const RISE = 0.335, DEEP = 0.66, NODE = 4.2, columns = [2, 4, 2];            // from one node to the next, up and across, and how large one is
   const spots = layers.map((nodes, n) => nodes.map((_, i) => {
     const rows = nodes.length / columns[n];
@@ -283,32 +347,19 @@ function drawNetwork({ layers, lines }, { thick, height, back, front, strands, e
   const disc = (ctx, [x, y], r, colour) => { ctx.beginPath(); ctx.arc(x, y, r, 0, 2 * Math.PI); ctx.fillStyle = colour; ctx.fill(); };
   const ring = (ctx, colour) => { ctx.lineWidth = 0.9; ctx.strokeStyle = colour; ctx.stroke(); };
 
-  if (asleep) {
-    strands.setTransform(1, 0, 0, 1, 0, 0);
-    strands.clearRect(0, 0, strands.canvas.width, strands.canvas.height);
-    strands.drawImage(asleep, 0, 0, strands.canvas.width, strands.canvas.height);
-  } else {
-    asleep = strands.canvas;
-    // the middle of the glass is dark, so that the light stands out
-    const [cx, cy] = at(thick / 2, (back + front) / 2, height / 2), tall = 0.62 * height * K, dark = strands.createRadialGradient(0, 0, 0.35 * tall, 0, 0, tall);
-    dark.addColorStop(0, "rgba(7, 7, 14, 0.85)");
-    dark.addColorStop(1, "rgba(7, 7, 14, 0)");
-    strands.save();
-    strands.translate(cx, cy);
-    strands.scale(thick / height, 1);
-    disc(strands, [0, 0], tall, dark);
-    strands.restore();
+  sleeping("network", strands, () => {
+    darken(strands, { thick, height, back, front }, thick / height);
     strands.lineWidth = 0.6;
     strands.strokeStyle = "rgba(184, 176, 255, 0.1)";
     lines.forEach((side, n) => side.forEach((row, k) => row.forEach((_, i) => join(strands, n, k, i))));
     for (const spot of spots.flat()) { disc(strands, spot, NODE, "#0d0c1f"); ring(strands, "rgba(184, 176, 255, 0.6)"); }
-  }
+  });
 
-  // Of the lines on each side only the strongest are lit, and the strongest of them last, over the others
+  // Of the lines on each side only the strongest are lit, and the strongest of them last, over the others. Full light has the very strongest, or blame of the size of `scale`
   const LIT = 250;
   lines.forEach((side, n) => {
-    const all = side.flatMap((row, k) => row.map((v, i) => [v, k, i])).sort((a, b) => Math.abs(b[0]) - Math.abs(a[0])), most = all[0][0];
-    for (const [v, k, i] of all.slice(0, LIT).filter(([v]) => v).reverse()) {
+    const all = side.flatMap((row, k) => row.map((v, i) => [v, k, i])).sort((a, b) => Math.abs(b[0]) - Math.abs(a[0])), most = scale ?? all[0][0];
+    for (const [v, k, i] of all.slice(0, LIT).filter(([v]) => Math.abs(v) > (scale ? 0.01 * scale : 0)).reverse()) {
       const light = Math.abs(v / most);
       ends.lineWidth = 0.6 + 0.9 * light;
       ends.strokeStyle = see(rgb(v < 0 ? NEG : POS), 0.2 + 0.8 * light);
@@ -346,7 +397,7 @@ function drawBar({ level, sign }, { thick, height, back, front, wall, strands, e
   return (left) => "matrix(1 0 0 " + (1 - left).toFixed(3) + " 0 " + (left * foot).toFixed(1) + ")";
 }
 
-const SOLE = 0.22;                               // how high the lowest stair is, so that there is a stair to see where nothing is left to gain
+const SOLE = 0.22;                               // how high the lowest stair is, so that there is a stair to see at the end of the run
 const stairTop = (share, height) => SOLE + share * (height - SOLE);
 
 // Stairs from left to right, and in each a strand of light as long as the stair is high. The light rises from the foot.

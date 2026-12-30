@@ -1,7 +1,7 @@
 // The parts of the model, in the order text passes through them.
 // `takes` names the data part that a part is made from, and `gives` the one that an operation writes.
 
-const LEARNED = ["unembedding", "mlp", "embedding"];    // the parts with numbers to learn, in the order the blame reaches them
+const LEARNED = ["unembedding", "mlp", "attention", "position", "embedding"];    // the parts with numbers to learn, in the order the blame reaches them
 
 const PARTS = [
   { id: "text", name: "text", kind: "data",
@@ -20,25 +20,25 @@ const PARTS = [
     line: "swaps each token for a vector",
     about: "A big lookup table with one row of numbers for every token the model knows. Each token id is swapped for its row, called a vector. Training is what fills this table with meaning." },
 
-  { id: "position", name: "position", kind: "operation",
+  { id: "position", name: "position", kind: "operation", gives: "vectors",
     line: "tells the model where each token sits",
-    about: "A second lookup table, with one row per position in the text. Its row is added to each vector, so the model can tell the first token from the tenth." },
+    about: "A second lookup table, with one row for every place in a text. The row of its place is added to the row of each token. Without it the model could not tell \"pots\" from \"tops\" once it has read them: the same letters, and nothing to say in which order." },
 
   { id: "vectors", name: "vectors", kind: "data",
     line: "one vector per token",
-    about: "One vector for each token, side by side. Every block that follows reads these vectors and adds to them, so they carry more and more about the text." },
+    about: "One vector for each token, side by side. The blocks that follow read these vectors and add to them, so they carry more and more about the text." },
 
   { id: "norm", name: "layer norm", kind: "operation",
     line: "keeps the numbers in range",
     about: "Rescales each vector so its numbers stay in a comfortable range. It keeps training steady when many blocks are stacked." },
 
-  { id: "attention", name: "attention", kind: "operation",
-    line: "where tokens talk to each other",
-    about: "Each token asks a question, every token before it offers an answer, and the best matches are mixed into the asker's vector. This is how a word learns from its context." },
+  { id: "attention", name: "attention", kind: "operation", takes: "vectors", gives: "vectors",
+    line: "where each token looks back at those before it",
+    about: "The only part where one token learns anything of another. Each looks back at the tokens before it, takes the most from those that fit what it is looking for, and adds that to its own vector. So the model reads a text, and not just its last token." },
 
   { id: "mlp", name: "MLP", kind: "operation", takes: "vectors", gives: "vectors",
     line: "where each token thinks alone",
-    about: "A token comes in as a vector, a list of numbers. A crowd of neurons, four times its size, reads it. Each one weighs all the numbers in its own way: if the result is above zero it fires, if not it stays silent. The ones that fire add to the vector. Every token goes through alone. The name is short for multilayer perceptron." },
+    about: "A token comes in as a vector, a list of numbers. A crowd of neurons, four times its size, reads it. Each one weighs all the numbers in its own way: if the result is above zero it fires, if not it stays silent. The ones that fire add to the vector. Every token goes through alone, but by now its vector holds something of the tokens before it too. The name is short for multilayer perceptron." },
 
   { id: "unembedding", name: "unembedding", kind: "operation", takes: "vectors", gives: "logits",
     line: "turns a vector into scores",
@@ -70,11 +70,11 @@ const PARTS = [
 
   { id: "optimizer", name: "optimizer", kind: "training", takes: "backprop", learns: LEARNED,
     line: "nudges every number a little",
-    about: "Moves every number in the model a small step in the direction that lowers the loss. Repeated many thousands of times, that is all learning is." },
+    about: "Moves every number in the model a small step in the direction that lowers the loss. When there is too much blame at once it is cut down to a cap first, so that no step goes farther than its size says. Repeated many thousands of times, that is all learning is." },
 
   { id: "training", name: "training loop", kind: "training", takes: "text", learns: LEARNED, repeats: ["loss", "backprop", "optimizer"],
     line: "one small step, thousands of times",
-    about: "One step of training is small: take fresh pieces of the stories, measure the loss, send the blame back, move every number a little. This part repeats that step thousands of times. Nobody tells the model any rule of English: what it knows, it picked up here." },
+    about: "One step of training is small: take some pieces of the stories, measure the loss, send the blame back, move every number a little. This part repeats that step thousands of times. Nobody tells the model any rule of English: what it knows, it picked up here." },
 ];
 
 // What stands on the plate, left to right: [part id, thickness, height].
