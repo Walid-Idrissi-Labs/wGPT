@@ -1014,9 +1014,70 @@ select {
 .wrote span:empty { visibility: hidden; }
 .wrote .is-special { font-size: 8px; }
 
+/* What it has learned: one stage for two pictures. Both are always there, one of them out of sight, so that nothing below moves when the other takes its place */
+.run-learned { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; margin-top: 24px; }
+#panel-view .run-learned > * { margin: 0; }
+.run-stage { display: grid; align-items: end; margin-top: 26px; container-type: inline-size; }      /* the letters over the table stand in this margin */
+.run-stage > * { grid-area: 1 / 1; min-width: 0; transition: opacity 0.35s, visibility 0.35s; }
+.run-stage > .is-off { visibility: hidden; opacity: 0; }
+
+/* What follows what: a table of light in dark glass, and beside it one row pulled out. Where there is no room beside it, under it */
+.known { display: flex; flex-wrap: wrap; gap: 12px 24px; }
+
+/* the picture over the light is 374 units wide and 240 high, and the glass reaches 4 units past the lights on every side */
+.known-table { position: relative; flex: 1 1 340px; align-self: flex-start; max-width: 374px; margin: 0 4px 4px 0; }      /* never stretched: the lights would leave their rings */
+
+.known-table::before,
+.known-table canvas {
+  position: absolute;
+  left: calc(100% * 10 / 374);
+  top: calc(100% * -4 / 240);
+  width: calc(100% * 368 / 374);
+  height: calc(100% * 248 / 240);
+}
+
+.known-table::before { content: ""; border: 1px solid rgba(184, 176, 255, 0.4); border-radius: 8px; background: #0f0e22; }
+.known-table canvas { opacity: 0; transition: opacity 0.25s 0.15s; }       /* the old light goes out once the new one is on */
+.known-table .is-lit { opacity: 1; transition: opacity 0.2s; }
+.known-table .heat { position: relative; }
+.known-table .rings { fill: none; stroke: var(--accent-hi); stroke-width: 0.8; stroke-opacity: 0.6; pointer-events: none; }
+.known-table text { fill: color-mix(in srgb, var(--ink) calc(var(--known, 0) * 100%), var(--ink-3)); font-size: 9px; text-anchor: middle; }
+
+.known-side { display: flex; flex: 1 1 170px; flex-direction: column; gap: 6px; }
+.known-side .key { margin: 0; }
+
+/* what the rings are, and what the light */
+.known-signs { display: flex; flex-wrap: wrap; gap: 4px 18px; color: var(--ink-3); font-size: 13px; }
+.known-signs span { display: flex; align-items: center; gap: 8px; }
+.known-signs span::before { content: ""; box-sizing: border-box; width: 11px; height: 11px; border: 1px solid var(--accent-hi); border-radius: 50%; }
+.known-signs :last-child::before { border: 0; background: radial-gradient(#9fd0ff 35%, #338ced 38%); }
+
+.known-row { margin-top: auto; }                /* level with the foot of the table */
+.known-row .caption { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; }
+.known-row select { flex: 1; min-width: 0; padding: 4px 12px; }
+
+/* a bar is a tube of glass, as long as the chance in the stories. The light in it is what the model gives */
+.tubes { gap: 4px; margin: 0; max-width: none; }
+.tubes li { grid-template-columns: 22px 1fr 46px; }
+.tubes :is(.tube, .meter) { grid-row: 1; grid-column: 2; }
+.tubes .tube { box-sizing: content-box; height: 10px; padding: 0 2px; border: 1px solid rgba(198, 190, 255, 0.6); border-radius: 6px; background: #0f0e22; }
+.tubes .meter { z-index: 1; margin: 0 3px; }
+.tubes i { grid-column: 3; }
+
+/* on a phone the row is one line under the table: the likeliest three, in numbers */
+@container (max-width: 533px) {
+  .known-side { gap: 8px; }
+  .known-row { display: flex; align-items: center; gap: 14px; }
+  .known-row .caption { flex: none; margin: 0; }
+  .known-row select { width: 84px; }
+  .known-row .tubes { display: flex; flex: 1; justify-content: space-between; }
+  .tubes li { display: flex; gap: 6px; }
+  .tubes :is(.tube, .meter, li:nth-child(n + 4)) { display: none; }
+}
+
 /* The example as the model of that moment reads it. Under each letter a light: how sure the model was of the one that came next */
 .run-film { container-type: inline-size; }
-.run-film .arches { height: 150px; }
+.run-film .arches { height: 174px; }
 .columns .knew { margin-top: 7px; position: relative; justify-self: center; width: 13px; height: 13px; border: 1px solid rgba(198, 190, 255, 0.4); border-radius: 50%; }
 .knew::before { content: ""; position: absolute; inset: 1px; border-radius: 50%; background: radial-gradient(#cfe6ff 22%, #338ced 62%); box-shadow: 0 0 9px 1px #338ced; opacity: var(--sure, 0); }
 
@@ -1030,7 +1091,7 @@ select {
 .run-key .caption { display: flex; align-items: center; gap: 8px; margin: 0; color: inherit; font: inherit; letter-spacing: 0; text-transform: none; }
 .run-key .caption::before { content: ""; box-sizing: border-box; flex: none; width: 20px; height: 9px; border: 1.5px solid var(--accent-hi); border-bottom: 0; border-radius: 10px 10px 0 0; }
 .run-key .caption:last-child::before { width: 11px; height: 11px; border: 0; border-radius: 50%; background: radial-gradient(#cfe6ff 22%, #338ced 62%); }
-.run-key + .key { min-height: 3.2em; color: var(--ink-2); }      /* what happens now: two lines, on a phone more, so that what is below stays where it is */
+.run-stage + .key { min-height: 4.8em; margin-top: 14px; color: var(--ink-2); }      /* what happens now: three lines, on a phone more, so that what is below stays where it is */
 
 /* The time axis. In the pictures, 566 units wide, the first moment stands at 44 and the last at 554. --at runs from 0 to 1 between them */
 .run {
@@ -1087,6 +1148,19 @@ select {
 
 .run-chart span:is(.is-under, .is-left) { right: auto; left: 8.8%; }      /* on the side where the line is out of the way */
 .run-chart span.is-under { padding: 0 4px; transform: translateY(3px); background: var(--page); }      /* it crosses the strands: they stop behind it */
+
+/* the name of a line, beside it */
+.run-chart b {
+  position: absolute;
+  z-index: 1;
+  transform: translate(calc(-100% - 4px), calc(-100% - 1px));       /* up and to the left of where it is halfway up */
+  color: var(--ink-2);
+  font: 12px/1 var(--mono);
+  text-shadow: 0 0 3px var(--page), 0 0 3px var(--page);
+  white-space: nowrap;
+}
+
+.run-chart b:last-child { transform: translate(calc(-100% - 4px), -55%); }      /* this one climbs in one go: its name fits between it and the other line */
 
 .curve .glow { fill: var(--accent); fill-opacity: 0.45; }
 .curve .core { fill: #f2f0ff; }
@@ -1519,12 +1593,13 @@ input[type="range"]:focus-visible::-moz-range-thumb { background: var(--accent-h
   .run-chart span { font-size: 10px; }
   .run-chart span:nth-child(3) { width: 46%; text-align: right; }      /* the middle one in two lines: in one it would lie on the curve */
   .run-chart span.is-under { font-size: min(10px, 2.55vw); }           /* and this one must not reach the curve */
+  .run-chart b { font-size: 11px; }
   .run-count b { font-size: 26px; }
   .run-head + .key { font-size: clamp(11px, 3.15vw, 13px); }     /* it stays on one line, however many tokens */
   #panel-flow .cycle .caption { padding: 13px 14px; }
-  .run-film .arches { height: 112px; }
+  .run-film .arches { height: 200px; }
   #panel-flow .is-spare { display: none; }
-  .run-key + .key { min-height: 4.8em; }
+  .run-stage + .key { min-height: 8em; }
   .run-ticks span:nth-last-child(2) { display: none; }       /* the last two would run into each other */
   .wrote span { height: 24px; font-size: 13px; line-height: 24px; }
   .wrote .is-special { font-size: 6px; }

@@ -27,7 +27,9 @@ ROOT = Path(__file__).resolve().parent
 SEED = 0                    # the same seed gives the same starting numbers on every run
 EXAMPLE = 24                # how many tokens of the training text the page follows through every part
 WRITING_SEED = 1            # the luck the model writes with at each moment of its training. With this one no moment draws END, so each writes its full length
-LEVELS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_"    # a share of attention is written as one of these 64 characters, where there are too many to write as numbers
+COMMON = 36                 # how many of the most common tokens the table of "what follows what" has a column for. Together they are nearly 99 in 100 of all tokens
+ROWS = 24                   # and how many of them it has a row for, the most common first: almost 95 in 100
+LEVELS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_"    # a chance in that table, or a share of attention, is written as one of these 64 characters
 STEPS = ((0.1, 1), (0.1, 10), (0.3, 1), (1, 1))     # step sizes and how many steps: the page takes these too and must land where we do. One text alone gives a far longer blame than a batch of training, so on the example even these are big steps
 PIECES = 1_563              # how many pieces of the unseen text each moment of the run is measured on: the same ones evaluate reads for the loss
 BACK = 16                   # how far back the looks of attention are followed: at the token itself, and at the 15 before it
@@ -110,22 +112,26 @@ def model_at(moment):
 # ---- the run itself, moment by moment: the two losses, what the model wrote then, and what it did on unseen text and on the example ----
 unseen = np.array(valid[:PIECES * CONTEXT + 1])
 read, came = unseen[:-1].reshape(PIECES, CONTEXT), unseen[1:].reshape(PIECES, CONTEXT)     # (pieces, T): what the model reads, and the token that came after each one
-moments, looks, example = [], [], []
+moments, tables, looks, example = [], [], [], []
 for moment, steps in enumerate(run["steps"]):
     then = model_at(moment)
     wrote = then.generate(train[:EXAMPLE], 60, np.random.default_rng(WRITING_SEED))[EXAMPLE:]       # the same seed every time: the same luck, another model
     moments.append([int(steps), round(float(run["train_loss"][moment]), 4), round(float(run["valid_loss"][moment]), 4), wrote.tolist()])
 
+    after = np.zeros((config.vocab_size, config.vocab_size))               # after[a, b]: the chance the model gave to b after a, added up over every place where a stands
     surprise_at = np.zeros(CONTEXT)                                        # its surprise at the token that came, added up for each place in a piece
     look = np.zeros(BACK)                                                  # the share of attention a token gave to itself, to the token before it, to the one before that, ...
     for i in range(0, PIECES, BATCH_SIZE):                                 # a batch of pieces at a time, so it needs little memory
         x, y = read[i:i + BATCH_SIZE], came[i:i + BATCH_SIZE]              # (B, T)
         chances = softmax(then.forward(x))                                 # (B, T, V)
+        for token in range(config.vocab_size):
+            after[token] += chances[x == token].sum(axis=0)                # (V,): what it expected at every place where this token stands
         right = np.take_along_axis(chances, y[..., None], axis=-1)         # (B, T, 1): at each place, the chance it gave to the token that came
         surprise_at -= np.log(right[..., 0]).sum(axis=0)                   # (T,)
         for t in range(BACK - 1, CONTEXT):                                 # the places with at least 15 tokens before them
             recent = then.attention.shares[:, t, t - BACK + 1:t + 1]       # (B, BACK): what the token at place t takes from the tokens up to it, itself last
             look += recent[:, ::-1].sum(axis=0)                            # turned round: itself first, then one back, two back, ...
+    tables.append(after / np.maximum(after.sum(axis=1, keepdims=True), 1))     # (V, V): a row for the token before, in it the chance of each token after, on average. The chances at one place add up to 1, so a row of `after` adds up to how often its token stands in the text
     by_place = surprise_at / PIECES                                        # (T,): the loss at each place of a piece. At place 0 the model has one token to go on, at place 127 it has 128
     looks.append(look / (PIECES * (CONTEXT - BACK + 1)))                   # (BACK,): on average
     assert abs(by_place.mean() - run["valid_loss"][moment]) < 1e-4         # all places together give the loss that train.py kept for this moment
@@ -134,6 +140,11 @@ for moment, steps in enumerate(run["steps"]):
     sure = chances[np.arange(EXAMPLE), train[1:EXAMPLE + 1]]               # (T,): the chance it gave to each token that really came
     example.append([rounded(sure), as_letters(then.attention.shares[0])])  # and (T, T), who took how much from whom: row t is token t
 assert all(len(row[3]) == 60 for row in moments), "a moment drew END and wrote less: try another WRITING_SEED"
+tables = np.array(tables)                                                  # (moments, V, V)
+often = pairs.sum(axis=1)                                                  # how often each token comes before another one in the training text
+counted = pairs / np.maximum(often[:, None], 1)                            # the same table counted in the stories: what the model is trying to reach
+common = np.argsort(-often, kind="stable")[:COMMON]                        # the most common tokens, most common first
+among = np.ix_(common[:ROWS], common)                                      # the rows and the columns of the table: what came last, and what comes next
 training = {                                                               # the same for every model the page shows: it tells of the run, not of one moment
     "code": link(fit),
     "facts": [
@@ -149,6 +160,9 @@ training = {                                                               # the
     "piece": CONTEXT,                                                      # tokens in a piece,
     "tokens": len(train),                                                  # tokens in the training text,
     "stories": report["kept"],                                             # and stories in it
+    "common": common.tolist(),                                             # the tokens of the next two tables: one column for each, and a row for each of the first 24
+    "follows": [as_letters(table[among]) for table in tables],             # what follows what in the model, at each moment: what it expected after a token, on average over the unseen text
+    "counted": as_letters(counted[among]),                                 # and in the stories
     "places": rounded(by_place),                                           # the loss at each place of a piece of unseen text, for the model at the end of the run
     "looks": [rounded(row) for row in looks],                              # at each moment, how much attention a token gives to itself, and to each of the 15 tokens before it
     "example": example,                                                    # at each moment, the example: the chance given to each token that came, and the shares of attention as letters
