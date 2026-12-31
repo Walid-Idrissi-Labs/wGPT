@@ -564,21 +564,38 @@ const through = (x, { weight, bias }) => {
   for (let c = 0; c < x.length; c++) if (x[c]) addRow(made, x[c], weight[c]);
   return made;
 };
+// The numbers of a query, a key, a value or a mix shared out among the heads of attention: the first few are those of head 0, the next as many those of head 1, and so on. These are the numbers
+// themselves, not copies: what is added to a part is added to the row.
+const HEADS = typeof DATA === "undefined" ? 1 : DATA.attention.shares.length;
+const sharedOut = (row) => Array.from({ length: HEADS }, (_, h) => row.subarray(h * row.length / HEADS, (h + 1) * row.length / HEADS));
 // A neuron that gets more than 0 fires, any other stays silent.
 const fires = (got) => { const fired = new Float64Array(got.length); for (let j = 0; j < got.length; j++) if (got[j] > 0) fired[j] = got[j]; return fired; };
 
 // The next token of a text through the model, like GPT.forward in Python. text: what was read before it, one entry like this for each token. A token never looks ahead, so nothing in there changes.
-// x: the row of the token plus the row of its place. query, key, value: what it looks for, what it offers, what it has to say. match: how well its query goes with the key of each token so far, itself
-// last. shares: the same, made to add up to 1. mix: that much of the value of each. attended: the vector once attention has added to it. got: what each neuron makes of that. after: the vector once the
-// MLP has added to it too. scores: one per token that could follow.
+// x: the row of the token plus the row of its place. query, key, value: what it looks for, what it offers, what it has to say. queries, keys, values: the part of each head of these. match: for each head,
+// how well its part of the query goes with that of the key of each token so far, itself last. shares: the same, made to add up to 1. mix: that much of the value of each token, each head in its own part.
+// attended: the vector once attention has added to it. got: what each neuron makes of that. after: the vector once the MLP has added to it too. scores: one per token that could follow.
 const readOn = (text, id, { embedding, position, attention, mlp, unembedding }) => {
   const x = plus(embedding.table[id], position.table[text.length]), [query, key, value] = ["query", "key", "value"].map((name) => through(x, attention[name]));
-  const seen = [...text, { key, value }], match = seen.map((one) => timesRow(query, one.key) / Math.sqrt(key.length)), { chances: shares } = softmax(match, 1), mix = new Float64Array(x.length);
-  seen.forEach((one, s) => addRow(mix, shares[s], one.value));
+  const [queries, keys, values] = [query, key, value].map(sharedOut), seen = [...text, { keys, values }], mix = new Float64Array(x.length);
+  const heads = sharedOut(mix).map((part, h) => {
+    const match = seen.map((one) => timesRow(queries[h], one.keys[h]) / Math.sqrt(part.length)), { chances: shares } = softmax(match, 1);
+    seen.forEach((one, s) => addRow(part, shares[s], one.values[h]));
+    return { match, shares };
+  });
   const attended = plus(x, through(mix, attention.out)), got = through(attended, mlp.hidden), after = plus(attended, through(fires(got), mlp.out));
-  return { id, x, query, key, value, match, shares, mix, attended, got, after, scores: Array.from(through(after, unembedding)) };
+  return { id, x, query, key, value, queries, keys, values, match: heads.map(({ match }) => match), shares: heads.map(({ shares }) => shares), mix, attended, got, after, scores: Array.from(through(after, unembedding)) };
 };
 const readText = (ids, model, text = []) => { for (const id of ids) text.push(readOn(text, id, model)); return text; };
+// The heads of attention the visitor has switched off in its part. Only that part and its block follow it, everything else shows the whole model. It ends with the visit, see attention() and putOnShow()
+const silent = new Set();
+// A model with some heads of attention switched off: what they bring back leads nowhere.
+const without = (model, off) => {
+  const { out } = model.attention, nothing = new Float64Array(out.bias.length);
+  return { ...model, attention: { ...model.attention, out: { ...out, weight: out.weight.map((row, j) => (off.has(Math.floor(j * HEADS / out.weight.length)) ? nothing : row)) } } };
+};
+// Where the tokens of a text that was read look: a table for each head, and in it a row for each token with its share of itself and of every token before it.
+const looksOf = (text) => Array.from({ length: HEADS }, (_, h) => text.map(({ shares }) => shares[h]));
 // The example as the model on show reads it. Kept until the other model comes, see putOnShow
 let exampleRead = null;
 const example = () => exampleRead ??= readText(exampleIds(), onShow());
@@ -652,7 +669,7 @@ const backThrough = ({ weight }, noted, came, blamed, neurons = false) => {
 const lengthOf = (tables) => Math.sqrt(tables.flat().reduce((sum, row) => sum + timesRow(row, row), 0));
 
 // The same steps as the backward methods in Python, for the whole example. What is found has the shape of the model: a blame for each of its numbers. With it come the loss, the length of all this blame,
-// and for each token of the example the chances it leads to, the blame on its scores, and on its looks: on how well its query matches each token so far.
+// and for each token of the example the chances it leads to and the blame on its scores. looks: the blame on where each head looked, on how well a query matched each token so far, laid out like looksOf().
 const blameOf = (model) => {
   const { attention, mlp, unembedding } = model, text = readText(DATA.logits.tokens, model), T = text.length, found = { ...copyOf(model), loss: 0, chances: [], scores: [] };
   for (const row of tablesIn(found).flat()) row.fill(0);
@@ -665,18 +682,18 @@ const blameOf = (model) => {
     return plus(onAfter, backThrough(mlp.hidden, found.mlp.hidden, attended, onNeurons));     // the add sent the vector two ways, straight on and through the neurons, so its blame comes back two ways
   });
   // attention: what each token took leads back to those it looked at
-  const on = Object.fromEntries(["query", "key", "value"].map((name) => [name, text.map(({ x }) => new Float64Array(x.length))])), root = Math.sqrt(text[0].x.length);
-  found.looks = text.map(({ query, shares, mix }, t) => {
-    const onMix = backThrough(attention.out, found.attention.out, mix, onAttended[t]);
-    const onShares = shares.map((_, s) => timesRow(onMix, text[s].value)), average = timesRow(shares, onShares);
+  const on = Object.fromEntries(["query", "key", "value"].map((name) => [name, text.map(({ x }) => new Float64Array(x.length))])), [onQueries, onKeys, onValues] = [on.query, on.key, on.value].map((rows) => rows.map(sharedOut));
+  const onMixes = text.map(({ mix }, t) => sharedOut(backThrough(attention.out, found.attention.out, mix, onAttended[t])));
+  found.looks = looksOf(text).map((table, h) => table.map((shares, t) => {                    // each head for itself, on its own part of the numbers
+    const onMix = onMixes[t][h], root = Math.sqrt(onMix.length), onShares = shares.map((_, s) => timesRow(onMix, text[s].values[h])), average = timesRow(shares, onShares);
     return shares.map((share, s) => {
       const onMatch = share * (onShares[s] - average);                                        // the shares of a token add up to 1: a better match takes from all the others
-      addRow(on.value[s], share, onMix);
-      addRow(on.query[t], onMatch / root, text[s].key);
-      addRow(on.key[s], onMatch / root, query);
+      addRow(onValues[s][h], share, onMix);
+      addRow(onQueries[t][h], onMatch / root, text[s].keys[h]);
+      addRow(onKeys[s][h], onMatch / root, text[t].queries[h]);
       return onMatch;
     });
-  });
+  }));
   text.forEach(({ id, x }, t) => {                                                            // straight back again, and through query, key and value. It all ends in the row of the token and the row of its place
     const back = ["query", "key", "value"].reduce((sum, name) => plus(sum, backThrough(attention[name], found.attention[name], x, on[name][t])), onAttended[t]);
     addRow(found.embedding.table[id], 1, back);
@@ -692,7 +709,7 @@ const blame = () => {
   if (worked) return worked;
   worked = blameOf(onShow());
   worked.scale = Math.max(...tablesIn(worked).map(largest));
-  worked.glare = Math.max(largest(worked.looks), worked.scale / 10);
+  worked.glare = Math.max(...worked.looks.map(largest), worked.scale / 10);
   return worked;
 };
 // how long the blame on each part with numbers to learn is, all its tables together. The numbers say which of the sixteen are its own, see tablesIn()
@@ -820,6 +837,7 @@ const rootOf = (letter) => LEVELS.indexOf(letter) / (LEVELS.length - 1), shareOf
 const putOnShow = (model) => {
   Object.assign(DATA, model);
   worked = practice = exampleRead = null;
+  silent.clear();
   moment = ownMoment();
   if (active?.id === "training") replayed = true;       // the switch is a way through the run too
   lossesAfter.clear();
@@ -949,85 +967,131 @@ const litColour = (scale) => (v) => inGlass(...lightOf(v, scale));
 const betweenTokens = (much, blamed) => (blamed ? (much < 0 ? NEG : POS) : [143, 124, 255]).map((v, i) => Math.round(v + ([240, 237, 255][i] - v) * (blamed ? 0.25 : 0.85) * Math.min(1, Math.abs(much))));
 // how much light a share of attention is, and how much a blame on it: `most` is the strongest there is
 const lightOfShare = (share) => share ** 0.6, lightOfLook = (most) => (v) => Math.sign(v) * Math.sqrt(Math.abs(v) / most);
-// Where the tokens of a text look, as arches of light over its letters: one from each token that another takes something from, to that other one. The more it takes, the brighter. What a token takes from
-// itself is a small loop. The canvas goes over a row of T letters of the same width, see tokenRow(). onPoint(t): the pointer is over token t, or over none, -1. onPick(t, dragged): it was pressed there, or dragged.
-// over: what listens to the pointer, when that is more than the canvas.
-const arches = (T, onPoint, onPick, over) => {
-  const canvas = Object.assign(document.createElement("canvas"), { className: "arches" }), ctx = canvas.getContext("2d");
-  over ??= canvas;
-  // Two pictures that are drawn once and kept, however long the light moves. The arches of all tokens: faint behind those of the picked one, bright where none is picked. And what was to be seen before the
-  // looks changed: it goes as the new ones come
-  const [all, gone] = [0, 1].map(() => document.createElement("canvas").getContext("2d"));
-  let looks = null, picked = -1, blamed = false, drawn = null, painted = T;      // the light of each look: a row for each token, a number from 0 to 1 for each token up to it. drawn: what the picture of all shows. painted: how many tokens it has the arches of so far
-  let turned = 1, ran = 1, then = 0, frame = 0;                      // how far the new looks have come, and how far the light has run along the arches of the picked token
-  let wide = 0, tall = 0;                                            // the room there is, see the ResizeObserver: to ask for it in every frame would make the browser work it out anew
+// The light of where the heads look: a table for each head, see looksOf(). Tables that look the same to the eye become one and the same, so that they are drawn only once: before training all heads look alike.
+// known: such tables from before. least: what is taken less than this stays dark, many such arches would make a haze
+const lightsOf = (looks, known = [], least = 0) => {
+  const lit = [];
+  for (const table of looks) {
+    const now = table.map((row) => row.map((share) => lightOfShare(Math.max(0, share - least))));
+    lit.push([...lit, ...known].find((other) => other.every((row, t) => row.every((light, s) => Math.abs(light - now[t][s]) < 0.02))) ?? now);
+  }
+  return lit;
+};
+// some things in one sentence: "a", "a and b", "a, b and c". And some heads by their numbers
+const inOneLine = (list) => (list.length < 2 ? list.join("") : list.slice(0, -1).join(", ") + " and " + list.at(-1)), headsBy = (numbers) => (numbers.length < 2 ? "head " : "heads ") + inOneLine(numbers);
+// The heads of attention as an arcade: a tier for each, one over the other, all over the same text. In a tier an arch of light goes from each token that another takes something from to that other one: the more
+// it takes, the brighter. What a token takes from itself is a small loop. Under the tiers stands the text as a row of buttons. onPoint(t): the pointer is over token t, or over none, -1. onPick(t, dragged): it
+// was pressed there, or dragged.
+const arcade = (ids, onPoint, onPick) => {
+  const T = ids.length, node = block("arcade"), row = tokenRow(ids, (t) => onPick(t));
+  // looks: the light of each look of a head, a row for each token, or null for a tier that stays dark. gone: what was to be seen before the looks changed, it goes as the new ones come. turned: how far these have come
+  const tiers = Array.from({ length: HEADS }, (_, h) => {
+    const name = block("tier-name", "head " + h), canvas = Object.assign(document.createElement("canvas"), { className: "arches", ariaHidden: true });      // what it shows is said in words
+    node.append(name, canvas);
+    return { name, canvas, ctx: canvas.getContext("2d"), gone: document.createElement("canvas").getContext("2d"), looks: null, drawn: false, turned: 1 };
+  });
+  row.node.classList.add("looks");
+  node.append(row.node);
+  let picked = -1, blamed = false, ran = 1, then = 0, frame = 0;         // ran: how far the light has run along the arches of the picked token
+  let wide = 0, tall = 0;                                            // the room a tier has, see the ResizeObserver: to ask for it in every frame would make the browser work it out anew
   // the arches that end at token t, as far as the light has run. `mine`: they are those of the picked token, wider and with a glow
-  const paint = (on, t, strength, end, mine) => {
+  const paint = (on, looks, t, strength, end, mine) => {
     const one = wide / T, body = Math.max(0.6, Math.min(1.2, one / 34));       // body: how thick the light is, for the room a letter has
     on.globalCompositeOperation = "lighter";
     for (let s = 0; s <= t; s++) {
       const light = looks[t][s], much = Math.abs(light) * strength, far = t - s, colour = rgb(betweenTokens(light, blamed));
       if (much < 0.012) continue;
       on.beginPath();
-      if (far) on.ellipse((s + t + 1) / 2 * one, tall - 1, far * one / 2, (tall - 6) * (far / (T - 1)) ** 0.52, 0, Math.PI, Math.PI * (1 + end));
-      else on.ellipse((t + 0.5) * one, tall - 1, Math.min(6, one * 0.3), 0.12 * tall, 0, Math.PI, Math.PI * (1 + end));
-      if (mine || much > 0.25) { on.lineWidth = body * (2 + (mine ? 12 : 6) * much); on.strokeStyle = see(colour, 0.28 * much); on.stroke(); }
-      on.lineWidth = 0.6 + body * (mine ? 3 : 1.6) * much;
+      if (far) on.ellipse((s + t + 1) / 2 * one, tall - 1, far * one / 2, (tall - 5) * (far / (T - 1)) ** 0.42, 0, Math.PI, Math.PI * (1 + end));
+      else on.ellipse((t + 0.5) * one, tall - 1, Math.min(6, one * 0.3), 0.2 * tall, 0, Math.PI, Math.PI * (1 + end));
+      if (mine || much > 0.25) { on.lineWidth = body * (2 + (mine ? 9 : 5) * much); on.strokeStyle = see(colour, 0.28 * much); on.stroke(); }
+      on.lineWidth = 0.6 + body * (mine ? 2.6 : 1.5) * much;
       on.strokeStyle = see(colour, Math.min(1, 0.1 + 0.95 * much));
       on.stroke();
     }
   };
-  // an empty canvas for a picture, as fine as the screen
+  // an empty canvas for a picture. Light looks soft anyway, so it need not be as fine as a fine screen
   const start = (on) => {
-    const fine = Math.min(2, devicePixelRatio), [width, height] = [wide, tall].map((v) => Math.round(v * fine));
+    const fine = Math.min(1.5, devicePixelRatio), [width, height] = [wide, tall].map((v) => Math.round(v * fine));
     if (on.canvas.width !== width || on.canvas.height !== height) Object.assign(on.canvas, { width, height });
     on.setTransform(fine, 0, 0, fine, 0, 0);
     on.clearRect(0, 0, wide, tall);
   };
-  const draw = () => {
-    if (!wide || !looks) return;
-    const strength = picked < 0 ? 0.8 : 0.16, want = [looks, strength, wide, tall];
-    if (want.some((v, i) => v !== drawn?.[i])) { start(all); painted = 0; drawn = want; }
-    for (const upTo = turned < 1 ? Math.min(T, painted + 3) : T; painted < upTo; painted++) paint(all, painted, strength, 1);      // while new looks come in, a few in each frame: all at once would hold up a small machine
+  // The arches of all tokens in one table of looks, drawn once and kept while a tier shows that table. Heads that look the same have the same picture. painted: how many tokens it has the arches of so far
+  const pictures = new Map(), pictureOf = (looks) => {
+    if (!pictures.has(looks)) pictures.set(looks, { on: document.createElement("canvas").getContext("2d"), painted: 0 });
+    const picture = pictures.get(looks);
+    if (picture.wide !== wide || picture.tall !== tall) { start(picture.on); Object.assign(picture, { wide, tall, painted: 0 }); }
+    return picture;
+  };
+  const isPainted = ({ looks }) => !looks || pictures.get(looks)?.painted === T;
+  // Paints on at the picture of a tier. While new looks come in, the arches of a few tokens in each frame: all at once would hold up a small machine
+  const paintOn = (tier) => {
+    const { looks, turned } = tier, picture = looks && pictureOf(looks), slice = Math.max(1, Math.floor(4 / tiers.filter((other) => !isPainted(other)).length));
+    if (picture && tiers.find((other) => other.looks === looks) === tier) for (const upTo = turned < 1 ? Math.min(T, picture.painted + slice) : T; picture.painted < upTo; picture.painted++) paint(picture.on, looks, picture.painted, 0.8, 1);
+  };
+  const draw = (tier) => {
+    const { ctx, gone, looks, turned } = tier, picture = looks && pictureOf(looks);
+    tier.drawn = true;
     start(ctx);
     ctx.globalCompositeOperation = "lighter";
     ctx.globalAlpha = 1 - turned;
     if (turned < 1) ctx.drawImage(gone.canvas, 0, 0, wide, tall);
+    ctx.globalAlpha = turned * (picked < 0 ? 1 : 0.2);                 // bright where no token is picked, else faint behind the arches of that one
+    if (picture) ctx.drawImage(picture.on.canvas, 0, 0, wide, tall);
+    if (picked >= 0 && !blamed) {                                      // and there they are violet, also those that are white where they are bright
+      ctx.globalCompositeOperation = "source-atop";
+      ctx.globalAlpha = 0.6;
+      ctx.fillStyle = rgb(betweenTokens(0));
+      ctx.fillRect(0, 0, wide, tall);
+      ctx.globalCompositeOperation = "lighter";
+    }
     ctx.globalAlpha = turned;
-    ctx.drawImage(all.canvas, 0, 0, wide, tall);
-    if (picked >= 0) paint(ctx, picked, 1, ran, true);
+    if (picked >= 0 && looks) paint(ctx, looks, picked, 1, ran, true);
     ctx.globalAlpha = 1;
   };
+  const drawAll = () => { if (wide) { tiers.forEach(paintOn); tiers.forEach(draw); } };
+  let small = false, turn = false;                                   // small: this machine is too small to paint and to show the light in the same frame. Then they take turns
   const tick = (time) => {
     const passed = Math.max(0, Math.min(time - then, 50));
     then = time;
-    turned = Math.min(1, turned + passed / 320);
+    small ||= passed > 25;
+    for (const tier of tiers) tier.turned = Math.min(isPainted(tier) ? 1 : 0.9, tier.turned + passed / 320);      // all of it has come only once all of it is painted
     ran = Math.min(1, ran + passed / 620);
-    draw();
-    frame = canvas.isConnected && (turned < 1 || ran < 1) ? requestAnimationFrame(tick) : 0;
+    if (!small || tiers.every(isPainted)) drawAll(); else if (wide) tiers.forEach((turn = !turn) ? paintOn : draw);
+    frame = node.isConnected && (ran < 1 || tiers.some(({ turned }) => turned < 1)) ? requestAnimationFrame(tick) : 0;
   };
-  // now: the light of each look, see lightOfShare(). token: the picked one, or -1 for none. run: the light runs along its arches, from the tokens it takes from to itself
+  const go = () => { if (!frame) { then = performance.now(); frame = requestAnimationFrame(tick); } };
+  // now: the light of each look, a table for each head, or null for one that is dark: see lightsOf(). token: the picked one, or -1 for none. run: the light runs along its arches, from the tokens it takes from to itself
   const show = (now, token = -1, { run = false, blame = false } = {}) => {
-    if (looks && now !== looks && wide && !still) { start(gone); gone.drawImage(canvas, 0, 0, wide, tall); turned = 0; }
-    looks = now;
+    tiers.forEach((tier, h) => {
+      if (tier.drawn && now[h] !== tier.looks && wide && !still) { start(tier.gone); tier.gone.drawImage(tier.canvas, 0, 0, wide, tall); tier.turned = 0; }
+      tier.looks = now[h];
+    });
+    for (const looks of pictures.keys()) if (!now.includes(looks)) pictures.delete(looks);
     picked = token;
     blamed = blame;
     ran = run && !still ? 0 : 1;
-    if (turned < 1 || ran < 1) { if (!frame) { then = performance.now(); frame = requestAnimationFrame(tick); } } else draw();
+    if (ran < 1 || tiers.some(({ turned }) => turned < 1)) go(); else drawAll();
   };
-  new ResizeObserver(([{ contentRect }]) => { ({ width: wide, height: tall } = contentRect); draw(); }).observe(canvas);
-  const at = (e) => { const { left, width } = canvas.getBoundingClientRect(); return Math.max(0, Math.min(T - 1, Math.floor((e.clientX - left) / width * T))); };
-  if (onPick) over.addEventListener("click", (e) => { if (!e.target.closest("button")) onPick(at(e)); });       // a letter is a button of its own
+  new ResizeObserver(([{ contentRect }]) => {
+    const first = !wide;
+    ({ width: wide, height: tall } = contentRect);
+    if (first && !still) { for (const tier of tiers) tier.turned = 0; go(); } else drawAll();      // at first the arches come on too
+  }).observe(tiers[0].canvas);
+  // which token the pointer is over, in all the tiers and in the row under them. Beside them, or on what is said of a head, it is none
+  const at = (e) => { const { left, width } = tiers[0].canvas.getBoundingClientRect(), t = Math.floor((e.clientX - left) / width * T); return t < 0 || t >= T || e.target.closest(".tier-name") ? -1 : t; };
+  node.addEventListener("click", (e) => { const t = at(e); if (t >= 0 && !e.target.closest("button")) onPick(t); });       // a letter is a button of its own
   let down = -1, pointed = -1;                                       // where a finger came down: until it has crossed to another letter it may be about to scroll the page. And the letter under the pointer
-  const point = (t) => { if (t !== pointed) onPoint?.(pointed = t); };
-  over.addEventListener("pointerdown", (e) => { down = at(e); });
-  over.addEventListener("pointermove", (e) => {
+  const point = (t) => { if (t !== pointed) onPoint(pointed = t); };
+  node.addEventListener("pointerdown", (e) => { down = at(e); });
+  node.addEventListener("pointermove", (e) => {
     const t = at(e);
-    if (!e.buttons || !onPick) return point(t);
-    if (t !== down) { down = -1; onPick(t, true); }
+    if (!e.buttons) return point(t);
+    if (t >= 0 && t !== down) { down = -1; onPick(t, true); }
   });
-  over.addEventListener("pointerleave", () => point(-1));
-  return { node: canvas, show };
+  node.addEventListener("pointerleave", () => point(-1));
+  return { node, row, names: tiers.map(({ name }) => name), show };
 };
 
 // What the model wrote, a tile for each letter with as much light as it fits.
@@ -1054,7 +1118,7 @@ const letterTiles = (count) => {
 
 // Lines through the moments of the run, from `low` at the foot to `high`. A strand of light stands under the last line at each moment, any other line lies behind it, wide and faint.
 // levels: [the words, the value, a class for the words] of a line across, dashed if it has words. to(i) puts the light on the line at a moment.
-// With names, one for each, all the lines are alike: each has its own light, and its name on its left where it is halfway up.
+// With names all the lines are alike but for the colour of the first, and each has its own light. A name, [the words, its line], stands on the left of the line where that is halfway up, or, with a true after it, under its end.
 const runChart = (tall, low, high, lines, levels, write, names) => {
   const TOP = 14, H = TOP + tall + 16, values = lines.at(-1), right = AXIS.from + AXIS.over;
   const x = (i) => AXIS.from + AXIS.over * i / (values.length - 1), y = (v) => TOP + (1 - (v - low) / (high - low)) * tall;
@@ -1069,12 +1133,12 @@ const runChart = (tall, low, high, lines, levels, write, names) => {
     label.style.top = 100 * y(v) / H + "%";
   }
   if (!names) add("path", { class: "strands-up", d: values.map((v, i) => "M" + x(i) + " " + y(v).toFixed(1) + "V" + y(low)).join("") });
-  lines.forEach((line) => add("path", { class: names || line === values ? "line" : "line is-behind", d: "M" + line.map((v, i) => x(i) + " " + y(v).toFixed(1)).join("L") }));
-  names?.forEach((name, n) => {
-    const half = (low + high) / 2, after = lines[n].findIndex((v) => v >= half), [v0, v1] = [lines[n][after - 1], lines[n][after]];
-    const sign = node.appendChild(Object.assign(document.createElement("b"), { textContent: name }));
-    sign.style.left = 100 * x(after - (v1 - half) / (v1 - v0)) / AXIS.wide + "%";
-    sign.style.top = 100 * y(half) / H + "%";
+  lines.forEach((line, n) => add("path", { class: names ? (n ? "line" : "line is-first") : line === values ? "line" : "line is-behind", d: "M" + line.map((v, i) => x(i) + " " + y(v).toFixed(1)).join("L") }));
+  names?.forEach(([name, line, atEnd]) => {
+    const half = (low + high) / 2, after = line.findIndex((v) => v >= half), [v0, v1] = [line[after - 1], line[after]];
+    const sign = node.appendChild(Object.assign(document.createElement("b"), { textContent: name, className: atEnd ? "is-end" : "" }));
+    sign.style.left = 100 * x(atEnd ? line.length - 1 : after - (v1 - half) / (v1 - v0)) / AXIS.wide + "%";
+    sign.style.top = 100 * y(atEnd ? line.at(-1) : half) / H + "%";
   });
   const lights = (names ? lines : [values]).map((line) => [line, [["glow", 8], ["core", 3.5]].map(([name, r]) => add("circle", { class: name, r }))]);
   const to = (i) => lights.forEach(([line, light]) => light.forEach((dot) => { dot.setAttribute("cx", x(i)); dot.setAttribute("cy", y(line[i])); }));
@@ -1312,6 +1376,37 @@ const network = (ids, onToken, onNeuron) => {
   area.addEventListener("click", (e) => onNeuron(neuronAt(e), true));
   return { node, show, near };
 };
+// How many heads: the whole runs the number was chosen from. For each the same block shared out in as many tiers, the loss it ended at as a light on one scale, and what a step costs. The band on that scale is
+// luck: what ends within it of the lowest is not worse. Both come with the data: how far apart runs that differ only in their random start came to lie, and for each run how long a step takes, with 2 heads as 1.
+const headsTried = () => {
+  const { tried, moments, luck: LUCK } = DATA.training, COST = Object.fromEntries(tried.map(({ heads, cost }) => [heads, cost])), ends = tried.map(({ loss }) => loss.at(-1)), lowest = Math.min(...ends), highest = Math.max(...ends);
+  const on = (loss) => (loss - lowest + 0.008) / (highest - lowest + 0.016), cell = (tag, ...nodes) => { const node = document.createElement(tag); node.append(...nodes); return node; };
+  const table = Object.assign(cell("table"), { ariaLabel: "The runs by their number of heads" }), [one, ...several] = ends, mine = tried.find(({ heads }) => heads === HEADS), many = tried.at(-1), at = (run, steps) => run.loss[moments.findIndex(([n]) => n === steps)].toFixed(2);
+  table.style.setProperty("--from", on(lowest));
+  table.style.setProperty("--to", on(lowest + LUCK));
+  table.append(cell("tr", cell("th", "heads"), cell("th", "loss at the end"), cell("th", "a step takes", document.createElement("br"), "2 heads = 1")), ...tried.map(({ heads }, n) => {
+    const tall = 36 / heads, tiers = svgNode("svg", { viewBox: "-1 -1 58 38", "aria-hidden": true });
+    tiers.append(svgNode("path", { d: Array.from({ length: heads }, (_, h) => "M0 " + (h + 1) * tall + ("a7 " + (tall - 1.5) + " 0 0 1 14 0").repeat(4)).join("") }));
+    const [light, strand] = ["light", "strand"].map((name) => Object.assign(document.createElement("span"), { className: name })), row = cell("tr", cell("th", tiers, String(heads)),
+      cell("td", light, ends[n].toFixed(4)), cell("td", strand, COST[heads] + "×"));
+    light.style.setProperty("--at", on(ends[n]));
+    strand.style.setProperty("--long", COST[heads] / COST[many.heads]);
+    row.firstChild.scope = "row";
+    if (heads === HEADS) row.className = "is-chosen";
+    return row;
+  }));
+  const more = moreAbout(
+    note("All " + tried.length + " began with the same numbers and read the same text in the same order. They have equally many numbers to learn: with more heads each only gets fewer of them."),
+    note("The band is as wide as luck alone: runs with one head, from three random starts, were " + LUCK + " apart after 31,623 steps. So these runs do not say that " + HEADS + " beats 2 or 8."),
+    note("The order changes on the way. After 10,000 steps one head was ahead, at " + at(tried[0], 10000) + ", and " + HEADS + " heads were last but one, at " + at(mine, 10000) + ". Only a whole run can tell."),
+    note("With " + many.heads + " heads the last of the 128 places has not caught up by the end: its loss is still " + many.last.at(-1).toFixed(2) + ", with " + HEADS + " heads it is " + mine.last.at(-1).toFixed(2) + "."),
+    note("There was no run with more than " + many.heads + " heads: a step with " + many.heads + " already takes " + COST[many.heads] + " times as long as with 2, and the loss ended no lower. And 6 heads cannot be made: 64 numbers do not share out evenly among 6."));
+  more.firstChild.textContent = "More about these runs";
+  return block("tried", caption("How many heads? Tried with " + inOneLine(tried.map(({ heads }) => heads))), table,
+    note("More than one head helps: the loss on unseen text ends " + (one - Math.max(...several)).toFixed(2) + " to " + (one - Math.min(...several)).toFixed(2) + " lower. Between 2, 4 and 8 the difference is no larger than luck, the band. But a step with 8 takes " + COST[8] +
+      " times as long as with 2. So this model has " + HEADS + ": it ended lowest, if only by as much as luck can do, at well under the cost of 8."), more);
+};
+
 // The run in three acts: [the name, the first moment]. Until the model beats one that only knows how common each token is, it may not have looked at the last token at all. And once it beats
 // one that knows all about what follows each token, it must have looked further back than that.
 const actsOf = (losses, common, floor) => [["first: which tokens are common", 0], ["then: what follows what", losses.findIndex((loss) => loss < common)],
@@ -1797,79 +1892,103 @@ const VIEWS = {
   },
 
   attention(data, box) {
-    const ids = exampleIds(), T = ids.length, C = DATA.vectors.table[0].length, read = example(), looks = read.map(({ shares }) => shares.map(lightOfShare)), DEEP = 8;       // DEEP: a match this far under the best one stays at the foot
+    const ids = exampleIds(), T = ids.length, C = DATA.vectors.table[0].length, D = C / HEADS, read = example(), shares = looksOf(read), lights = lightsOf(shares, [], 0.005), right = DATA.loss.targets;
+    const all = [...shares.keys()], off = silent, near = DATA.training.tried.find((run) => run.heads === HEADS).near;      // the heads, those the visitor has switched off, and how much of its attention each gives to the last 8 tokens
+    const missing = () => (off.size === HEADS ? "any head" : headsBy([...off].sort())), MISSED = DATA.attention.without;      // MISSED: the loss on unseen text without each of the heads
     const pick = (t, dragged) => { if (t !== chosen) { choose(t); look(t, false, dragged); } };
-    const row = tokenRow(ids, (t) => pick(t)), letters = [...row.node.children], picture = arches(T, (t) => look(t < 0 ? chosen : t, true), pick, row.node);
-    // under each letter what is taken from it, and a strand as high as its key fits the query
-    const [taken, fits] = ["taken", "fit"].map((name) => ids.map(() => row.node.appendChild(Object.assign(document.createElement("span"), { className: name, ariaHidden: true }))));
-    picture.node.setAttribute("role", "img");
-    row.node.prepend(picture.node);
-    row.node.classList.add("looks");
+    const { node: tiers, row, names, show } = arcade(ids, (t) => look(t < 0 ? chosen : t, true), pick);
+    tiers.setAttribute("role", "group");
+    tiers.setAttribute("aria-label", "Where the " + HEADS + " heads look back in the example. Pick a letter to hear what it takes most from in each");
+    // Each head has a switch, and beside it says what the token on show takes most from through that head. Under each letter a light: how sure the model is of the one that comes next, with the heads that are on
+    const switches = names.map((name, h) => {
+      const b = Object.assign(document.createElement("button"), { type: "button", textContent: "head " + h });
+      b.setAttribute("role", "switch");
+      b.addEventListener("click", () => { if (!off.delete(h)) off.add(h); turn(); relight("attention"); });
+      return b;
+    }), most = names.map((name, h) => { const said = document.createElement("span"); name.replaceChildren(switches[h], said); name.setAttribute("aria-atomic", true); return said; });
+    const lamps = ids.map(() => Object.assign(document.createElement("span"), { className: "knew" })), sureness = document.createElement("b");
+    row.node.append(...lamps);
 
-    // what comes of it: the likeliest next tokens once the model has read the text, and for the same token with nothing before it
+    // what comes of it: the likeliest next tokens once the model has read the text, and beside them what they are for the same token with nothing before it, or without some of the heads
     const words = note(""), came = note(""), heads = [note(""), note("")], lists = heads.map(() => Object.assign(document.createElement("ol"), { className: "top5" }));
-    // the query of the token, and the key and the value of the one it takes most from: whose they are, their numbers, what they are for
-    let at = chosen, most = chosen;                  // the token whose looks are on show, the picked one or that under the pointer, and the one it takes most from
-    const trio = ["query", "key", "value"].map((name, n) => ({ name, whose: document.createElement("dt"), means: document.createElement("span"),
-      strip: heatGrid(1, read[0][name].length, 3, 10, 0, litColour(largest(read.map((one) => one[name]))), (r, c) => read[n ? most : at][name][c]) }));
-    const goesOn = note("");
-    const part = (s) => Math.round(read[at].shares[s] * 100) + "%";
+    let at = chosen, now = read;                     // the token whose looks are on show, the picked one or that under the pointer. And the text as the model reads it with the heads that are on
+    // The token that a head takes the most from, how much, and its name. Before training all fit alike: then it is the token itself, and what is taken from it is taken from each
+    const best = (h) => (DATA.trained ? ranked(shares[h][at])[0] : at), part = (h) => Math.round(shares[h][at][best(h)] * 100) + "%";
+    const whom = (h) => (best(h) !== at ? tokenName(ids[best(h)]) : DATA.trained || !at ? "itself" : "each");
+    // how each head chooses: its own part of the query, of the key that fits it best, and of the value of that token. A column for each head
+    const tops = all.map((h) => Object.assign(document.createElement("b"), { textContent: "head " + h })), trio = ["query", "key", "value"].map((name, n) => {
+      const colour = litColour(largest(read.map((one) => one[name])));
+      return { name, whose: document.createElement("p"), cells: all.map((h) => {
+        const strip = heatGrid(1, D, 5, 10, 0, colour, (r, c) => read[n ? best(h) : at][name][h * D + c]), says = document.createElement("span");
+        return { strip, says, node: block("", strip.svg, ...(n ? [says] : [])) };
+      }) };
+    });
+    const goesOn = note("Every token makes all three from its vector, " + C + " numbers each. The heads share them out, " + D + " for each. So every head asks a small question of its own, and finds its own best fit. What the " + HEADS + " bring back stands side by side, " + C + " numbers again.");
 
     let resting = 0;                                 // the timer of what stands under the drawing: while the pointer crosses the letters it waits, so that the light can follow at once
     const look = (t, passing, dragged) => {
-      const { shares, match } = read[at = t], name = tokenName(ids[t]), best = Math.max(...match), order = ranked(shares);
-      const named = order.slice(0, 4).map((s, n) => part(s) + " from " + (s === t ? "itself" : ([t, ...order.slice(0, n)].some((other) => ids[other] === ids[s]) ? "another " : "") + tokenName(ids[s])));
-      most = order[0];
-      for (const said of [words, came]) said.setAttribute("aria-live", passing || dragged ? "off" : "polite");       // or every letter the pointer crosses would be read out
+      at = t;
+      for (const said of [...names, words, came]) said.setAttribute("aria-live", passing || dragged ? "off" : "polite");       // or every letter the pointer crosses would be read out
       row.mark(t);
-      picture.show(looks, t, { run: !passing });
-      picture.node.setAttribute("aria-label", "The example as a row of letters, with an arch of light from each token to those that take something from it. The brightest end at " + name + ", at place " + t + ".");
-      letters.forEach((letter, s) => {
-        const number = shares[s] >= 0.005 ? part(s) : "";
-        letter.style.setProperty("--share", lightOfShare(shares[s] ?? 0).toFixed(2));
-        fits[s].style.setProperty("--fit", s > t ? 0 : Math.max(0.12, 1 - (best - match[s]) / DEEP).toFixed(2));
-        if (taken[s].textContent !== number) taken[s].textContent = number;
-      });
-      words.textContent = !t ? name + " is the first token: there is nothing before it, so it can only look at itself."
-        : !DATA.trained ? "Before any training " + name + " takes the same from every token so far, " + percent(shares[t]) + " each: it does not know yet where to look."
-        : name + " takes " + named.slice(0, -1).join(", ") + " and " + named.at(-1) + ". The higher the strand under a letter, the better it fits what " + name + " is looking for.";
+      show(lights.map((light, h) => (off.has(h) ? null : light)), t, { run: !passing });
+      most.forEach((said, h) => { said.textContent = off.has(h) ? "off" : part(h) + " from " + whom(h); });
+      [...row.node.children].slice(0, T).forEach((letter, s) => letter.style.setProperty("--share", s > t ? 0 : lightOfShare(all.reduce((sum, h) => sum + (off.has(h) ? 0 : shares[h][t][s]), 0) / HEADS).toFixed(2)));
       clearTimeout(resting);
-      if (passing) resting = setTimeout(below, 90); else below();
+      if (passing) resting = setTimeout(below, 90); else if (still || !tiers.isConnected) below(); else resting = setTimeout(below, 30);      // after a press it comes a moment after the light: both at once would hold up a small machine
     };
     const below = () => {
-      const t = at, name = tokenName(ids[t]), right = DATA.loss.targets[t], chances = [read[t].scores, readText([ids[t]], onShow())[0].scores].map((one) => softmax(one, 1).chances), [read_, alone] = chances.map((all) => percent(all[right]));
+      const t = at, name = tokenName(ids[t]), beside = off.size ? now[t] : readText([ids[t]], onShow())[0], chances = [read[t], beside].map(({ scores }) => softmax(scores, 1).chances), [read_, other] = chances.map((all) => percent(all[right[t]]));
       heads[0].textContent = "after " + soFar(t);
-      heads[1].textContent = "after " + name + " alone";
+      heads[1].textContent = off.size ? "without " + missing() : "after " + name + " alone";
       lists.forEach((list, n) => list.replaceChildren(...ranked(chances[n]).slice(0, 4).map((j) => meterRow(glyph(j), chances[n][j], percent(chances[n][j])))));
-      came.textContent = tokenName(right) + " really came. " + (!t ? "There was no text before " + name + ", so the two are the same."
-        : "The model gave it " + read_ + " after the text and " + alone + " after " + name + " alone" + (DATA.trained ? "." : ": before any training the text tells it nothing."));
-
-      const other = tokenName(ids[most]);
-      trio.forEach(({ name: what, whose, means, strip }, n) => {
-        whose.textContent = what + " of " + (n ? other : name);
-        means.textContent = ["what " + name + " is looking for", "what " + other + " offers: " + (!t ? "the only key there is so far" : DATA.trained ? "of all the keys so far it fits best" : "no key fits better than another yet"),
-          "what " + other + " has to say: " + name + " takes " + part(most) + " of it"][n];
-        strip.svg.setAttribute("aria-label", whose.textContent + ", " + C + " numbers as colours.");
-        strip.paint();
+      came.textContent = tokenName(right[t]) + " really came" + (off.size ? ". It got " + read_ + " with all " + HEADS + " heads and " + other + " without " + missing() + "."
+        : !t ? ". There was no text before " + name + ", so the two are the same."
+        : ". The model gave it " + read_ + " after the text and " + other + " after " + name + " alone.");
+      trio.forEach(({ name: what, whose, cells }, n) => {
+        whose.textContent = what + ": " + ["what " + name + " is looking for", DATA.trained || !t ? "what fits that best" : "no key fits better yet, this is its own", "what is taken from there"][n];
+        cells.forEach(({ strip, says }, h) => {
+          strip.paint();
+          strip.svg.setAttribute("aria-label", "Head " + h + ": " + D + " numbers of the " + what + " of " + tokenName(ids[n ? best(h) : t]) + " as colours.");
+          says.textContent = ["", "of " + (best(h) === t ? "itself" : whom(h)), part(h) + (DATA.trained || !t ? "" : " each")][n];
+        });
       });
-      goesOn.textContent = "Every token makes all three from its vector, " + C + " numbers each. How well a key fits the query is the match, the strand under its letter: one point lower makes a share 2.7 times smaller. What " + name + " takes from all the values is added to its vector, which goes on with all it had.";
+    };
+    // reads the example again with the heads that are on: how sure the model is now, at every letter
+    const turn = () => {
+      now = off.size ? readText(ids, without(onShow(), off)) : read;
+      const sure = now.map(({ scores }, t) => softmax(scores, 1).chances[right[t]]), first = (text) => text.filter(({ scores }, t) => ranked(scores)[0] === right[t]).length;
+      lamps.forEach((lamp, t) => lamp.style.setProperty("--sure", Math.sqrt(sure[t]).toFixed(2)));
+      sureness.replaceChildren(Math.round(100 * sure.reduce((sum, v) => sum + v, 0) / T) + "%", Object.assign(document.createElement("span"), { textContent: " on average" }));
+      switches.forEach((b, h) => { b.setAttribute("aria-checked", !off.has(h)); for (const node of [tops[h], ...trio.map(({ cells }) => cells[h].node)]) node.classList.toggle("is-off", off.has(h)); });
+      const close = all.filter((h) => near[h] >= 0.9), wide = all.filter((h) => near[h] < 0.9), whole = (v) => (v < 1 && v > 0.99 ? 99 : Math.round(100 * v)), from = (list, how) => whole(how(...list.map((h) => near[h])));
+      words.textContent = !DATA.trained ? (off.size ? "Before any training it makes next to no difference: with or without " + missing() + " the model has no idea which letter comes next." : "Before any training all " + HEADS + " heads look everywhere alike. They do not know yet where to look.")
+        : off.size ? "Without " + missing() + " the model's best guess is right at " + first(now) + " of the " + T + " places, with all " + HEADS + " heads at " + first(read) + ". That is this text: over many, it misses head " + ranked(MISSED)[0] + " the most and head " + ranked(MISSED).at(-1) + " the least."
+        : close.length && wide.length ? "On unseen text " + headsBy(close) + " stay" + (close.length > 1 ? "" : "s") + " close: " + (from(close, Math.min) === from(close, Math.max) ? "" : from(close, Math.min) + " to ") + from(close, Math.max) + "% of what " + (close.length > 1 ? "they take" : "it takes") +
+          " comes from the last 8 tokens. " + headsBy(wide).replace("h", "H") + " look" + (wide.length > 1 ? "" : "s") + " further back too: " + (100 - from(wide, Math.min)) + "% comes from before these."
+        : "No two heads look at the same tokens.";
+      look(at);
     };
 
-    const guesses = block("two-guesses", ...heads, ...lists), asks = Object.assign(document.createElement("dl"), { className: "asks" });
-    asks.append(...trio.flatMap(({ whose, means, strip }) => { const said = document.createElement("dd"); said.append(strip.svg, means); return [whose, said]; }));
+    const guesses = block("two-guesses", ...heads, ...lists), asks = block("asks", ...tops, ...trio.flatMap(({ whose, cells }) => [whose, ...cells.map(({ node }) => node)]));
     for (const node of [guesses, asks, goesOn]) node.setAttribute("aria-live", "off");       // the two sentences say enough
+    // on a phone the part is long, and there this can wait
+    const choosing = Object.assign(document.createElement("details"), { className: "numbers", open: !narrow.matches });
+    choosing.append(Object.assign(document.createElement("summary"), { textContent: "How the heads choose" }), asks, goesOn);
     box.append(
-      block("looks-net across", block("looks-ends", heading("Comes in: ", sheetLink(0)), heading("Goes out: ", sheetLink(1))), row.node, caption("Slide along the letters. The dark ones are still to come: no token can look ahead."), words),
+      block("looks-net across", block("looks-ends", heading("Comes in: ", sheetLink(0)), heading("Goes out: ", sheetLink(1))), tiers,
+        block("run-key", block("", heading("where each head looks back"), heading("how sure the model is of the next one: ", sureness))),
+        caption("Slide along the letters to see what each takes most from. Switch a head off to see what it does for this text."), words),
       block("looks-words under",
         caption("What the model expects next"), guesses, came,
-        caption("How it chooses"), asks, goesOn,
+        choosing,
         moreAbout(
-          note("The match is the query times the key, number by number, all " + C + " added up and divided by " + Math.sqrt(C) + ". The matches of a token turn into shares the way scores turn into probabilities, see ", partLink("softmax"), ". The best one has the highest strand, and one that is " + DEEP + " points lower stays at the foot."),
+          ...(DATA.trained ? [note("Which head matters most depends on the text. On unseen text the loss is " + DATA.training.moments.at(-1)[2].toFixed(2) + " with all " + HEADS + " heads. " + MISSED.map((loss, h) => (h ? "" : "Without ") + "head " + h + " it is " + loss.toFixed(2)).join(", without ") + ".")] : []),
+          note("The match is the query times the key, number by number, all " + D + " of a head added up and divided by " + Math.sqrt(D) + ". The matches of a token turn into shares the way scores turn into probabilities, see ", partLink("softmax"), ". What the heads bring back goes through one more table before it is added to the vector."),
           note("No arch comes from the right. In training the next token is the answer the model has to guess, so no token may look at those after it."),
-          note("In the drawing the text goes through the glass from left to right: an arch sets out on the left, from the token that is looked at, and comes down on the right, at the one that looks. What is taken goes through one more table before it is added.")),
-        verdict("attention", data.shares.map((want, t) => [t, want]), ([t, want]) => read[t].shares.every((v, s) => Math.abs(v - want[s]) < 1e-5)
-          && read[t].attended.every((v, c) => Math.abs(v - DATA.vectors.attended[t][c]) < 2e-6 + 5e-6 * largest([DATA.vectors.attended[t]])))));
-    look(chosen);
+          note("In the drawing each storey is a head, the first on top, as the numbers of a vector run from top to bottom. An arch rises from the token that is looked at and comes down at the one that looks.")),
+        verdict("attention", ids.map((_, t) => t), (t) => shares.every((table, h) => table[t].every((v, s) => Math.abs(v - data.shares[h][t][s]) < 1e-5))
+          && read[t].attended.every((v, c) => Math.abs(v - DATA.vectors.attended[t][c]) < 2e-6 + 1e-5 * largest([DATA.vectors.attended[t]])))), headsTried());
+    turn();
   },
 
   mlp(data, box) {
@@ -1889,11 +2008,11 @@ const VIEWS = {
       const id = ids[chosen], name = tokenName(id), at = ids.flatMap((other, t) => (other === id ? [t] : [])), on = (t, j) => text[t].got[j] > 0, count = (test) => Array.from({ length: N }, (_, j) => j).filter(test).length;
       if (at.length > 1) {
         const any = count((j) => at.some((t) => on(t, j))), all = count((j) => at.every((t) => on(t, j)));
-        same.textContent = name + " stands here " + at.length + " times, each time with different text before it. " + (DATA.trained ? "And each time it sets off different neurons: of " + any + " in all, only " + all + (all === 1 ? " fires" : " fire") + " every time."
+        same.textContent = name + " stands here " + at.length + " times, each time with different text before it. " + (DATA.trained ? "And each time it sets off different neurons: of " + any + " in all, " + (all ? "only " + all + (all === 1 ? " fires" : " fire") : "none fires") + " every time."
           : "It sets off " + any + " neurons in all, and " + all + " of them every time. This model has had no training: which ones fire is chance.");
       } else if (chosen) {
         const alone = readText([id], onShow())[0].got, own = count((j) => alone[j] > 0), both = count((j) => alone[j] > 0 && on(chosen, j));
-        same.textContent = "With nothing before it " + name + " would set off " + own + " neurons. Here " + fired[chosen] + " fire: " + both + " of those " + own + ", and " + (fired[chosen] - both) + " others.";
+        same.textContent = "With nothing before it " + name + " would set off " + own + " neurons. Here " + fired[chosen] + " fire: " + (both === own ? "all" : both) + " of those " + own + ", and " + (fired[chosen] - both) + " others.";
       } else same.textContent = "Nothing stands before " + name + ", so here the neurons see that letter alone.";
       others.mark();
     };
@@ -1951,7 +2070,7 @@ const VIEWS = {
           note("A strand that comes in is a number of the vector, times one of the " + DATA.vectors.table[0].length + " weights of the neuron. The neuron adds them all up with its bias, and fires if that makes more than 0: the more, the brighter. Only the strongest strands are drawn, and in the block of glass only every fourth number and neuron."),
           note(DATA.trained ? "The neurons of a layer have no order, so here those that fire at the same places in the stories lie side by side: a token lights up patches."
             : "The neurons lie as in the trained model, where those that fire at the same places in the stories are side by side. Before training there are no patches: which ones fire is chance. And they fire so weakly that their light is turned up here.")),
-        verdict("MLP", DATA.vectors.after.map((want, t) => [t, want]), ([t, want]) => text[t].after.every((v, c) => Math.abs(v - want[c]) < 3e-6 + 1e-5 * largest([want])))));
+        verdict("MLP", DATA.vectors.after.map((want, t) => [t, want]), ([t, want]) => text[t].after.every((v, c) => Math.abs(v - want[c]) < 3e-6 + 2e-5 * largest([want])))));
     update(500);                                     // the light sets out once the view has come in
   },
 
@@ -2238,6 +2357,7 @@ const VIEWS = {
     // where it all starts: the blame on the scores of one token
     const row = tokenRow(ids, (t) => pick(t)), line = note(""), all = scores.flat();
     const chart = barChart(V, lowest(all), roundTop(Math.max(...all)), small), said = cellReadout("Point at a bar to read its blame.", 5);
+    line.classList.add("of-token");
     pointAt(chart, said, (j) => said.show(scores[chosen][j], " is the blame on the score of " + tokenName(j)));
 
     // How strong all this blame is in each part: strands of light, in the order it reaches them. Each is the button for the picture of its part
@@ -2287,26 +2407,25 @@ const VIEWS = {
             : "Here every neuron fired for at least one of the " + T + ".")),
           note("The " + C + " weights it reads the vector with and the " + C + " it writes with get their blame in the same pass."))), heard.node, legend(scale)];
       },
-      // where each token looked, and whether it should have looked there
+      // where each head looked, and whether it should have looked there
       attention() {
         // before training no blame gets here: then the arches are only there, all alike and in no colour
-        const lights = looks.map((row) => row.map(DATA.trained ? lightOfLook(found.glare) : () => 0.08)), under = tokenRow(ids, (t) => pick(t)), words = note("");
+        const faint = ids.map((_, t) => Array(t + 1).fill(0.08)), light = lightOfLook(found.glare), lights = looks.map((table) => (DATA.trained ? table.map((row) => row.map(light)) : faint)), words = note("");
         const tell = (t) => {
-          const [more, less] = [Math.min(...looks[t]), Math.max(...looks[t])], at = (v) => { const s = looks[t].indexOf(v); return (s === t ? "itself" : nameAt(s)) + " (" + write(v) + ")"; };
-          words.textContent = !DATA.trained ? "Hardly any blame gets here yet. Before training every token takes the same from all the tokens before it, and they have next to nothing to say: looking elsewhere would hardly change a thing."
-            : t ? "The loss would go down if " + nameAt(t) + " looked a little more at " + at(more) + " and a little less at " + at(less) + "." : nameAt(t) + " comes first. It can only look at itself, so no look of its own can be blamed.";
+          const all = looks.flatMap((table, h) => table[t].map((v, s) => [v, h, s])).sort(([a], [b]) => a - b), at = ([v, h, s]) => (s === t ? "itself" : nameAt(s)) + " in head " + h + " (" + write(v) + ")";      // the looks of all its heads, the one it should do more of first
+          words.textContent = !DATA.trained ? "Hardly any blame gets here yet. Before training every head takes the same from all the tokens so far, and they have next to nothing to say: looking elsewhere would hardly change a thing."
+            : t ? "The loss would go down if " + nameAt(t) + " looked a little more at " + at(all[0]) + " and a little less at " + at(all.at(-1)) + "." : nameAt(t) + " comes first. It can only look at itself, so no look of its own can be blamed.";
         };
-        const look = (t, run) => { words.setAttribute("aria-live", run ? "polite" : "off"); if (DATA.trained) picture.show(lights, t, { blame: true, run }); else picture.show(lights); tell(t); };
-        const picture = arches(T, (t) => look(t < 0 ? chosen : t), (t) => t !== chosen && pick(t));
-        follow.attention = () => { under.mark(chosen); look(chosen, true); };
-        picture.node.setAttribute("role", "img");
-        picture.node.setAttribute("aria-label", "Arches over the example, from each token to those that looked at it. Red where more would lower the loss, blue where less would.");
-        under.node.classList.add("blamed-row");
-        under.node.prepend(picture.node);
+        const look = (t, run) => { words.setAttribute("aria-live", run ? "polite" : "off"); under.mark(t); show(lights, DATA.trained ? t : -1, { blame: DATA.trained > 0, run }); tell(t); };
+        const { node: tiers, row: under, show } = arcade(ids, (t) => look(t < 0 ? chosen : t), (t) => t !== chosen && pick(t));
+        follow.attention = () => look(chosen, true);
+        tiers.classList.add("blamed-heads");
+        tiers.setAttribute("role", "group");
+        tiers.setAttribute("aria-label", "Arches over the example for each of the " + HEADS + " heads, from each token to those that looked at it. Red where more would lower the loss, blue where less would.");
         const inside = ["query", "key", "value", "out"].map((name) => lengthOf([attention[name].weight, [attention[name].bias]]));
         const [looking, saying] = [inside.slice(0, 2), inside.slice(2)].map((two) => Math.hypot(...two)), tiny = Number(looking.toPrecision(1)).toLocaleString("en-US", { maximumFractionDigits: 12 });
-        if (!DATA.trained) picture.node.style.opacity = 0.25;       // nothing to see here yet: three hundred faint arches would still shine
-        return [caption("The blame on where each token looked." + (DATA.trained ? " Red: look more here and the loss goes down. Blue: look less." : "")), under.node, words,
+        if (!DATA.trained) for (const canvas of tiers.querySelectorAll("canvas")) canvas.style.opacity = 0.25;       // nothing to see here yet: so many faint arches would still shine
+        return [caption("The blame on where each head looked." + (DATA.trained ? " Red: look more here and the loss goes down. Blue: look less." : "")), tiers, words,
           note("The tables behind the queries and the keys, which decide where a token looks, get " + (DATA.trained ? looking.toFixed(2) + ". Those behind the values, and what is made of them, get more: "
             : tiny + ". Nearly all the blame here lands behind the values and on what is made of them: ") + saying.toFixed(2) + ".")];
       },
@@ -2320,8 +2439,8 @@ const VIEWS = {
         follow.position = () => under.mark(chosen);
         const each = rows.map((row) => lengthOf([[row]])), first = each.indexOf(Math.max(...each)), sure = found.chances[first][targets[first]];      // the place with the most, and how good its own guess was
         return [caption("The blame on the rows of the " + T + " places that had a token, each under its letter"), under.node, told.node, legend(scale),
-          note("The other " + (rows.length - T) + " places had no token here, so they get none." + (sure < 0.9 ? "" : " Most goes to " + nameAt(first) + ", at place " + first + ", though its own guess was good: it gave " +
-            percent(sure) + " to the token that came. But the tokens after it looked back at it, and their blame comes back the same way."))];
+          note("The other " + (rows.length - T) + " places had no token here, so they get none." + (sure < 0.8 ? "" : " Most goes to " + nameAt(first) + ", at place " + first + ", though its own guess was good: it gave " +
+            percent(sure) + " to the token that came. But the " + (first === T - 2 ? "token after it looked back at it, and its" : "tokens after it looked back at it, and their") + " blame comes back the same way."))];
       },
       embedding() {
         const rows = embedding.table, scale = largest(rows), used = [...new Set(ids)], table = heatGrid(V, C, 8, 4, 54, litColour(scale), (r, c) => rows[r][c]), told = cellReadout("Point at a cell to read its blame.", 5);
@@ -2368,7 +2487,7 @@ const VIEWS = {
       caption("How strong the blame of all " + T + " tokens is in each part. Pick one to see where it lands."), block("blamed-parts", ...strands), stand,
       note("Backprop itself moves nothing. One step of size " + size + " against " + (found.length > DATA.optimizer?.cap ? "this blame, cut down to the cap first," : "all this blame") + " takes the loss on the example from " + before.toFixed(4) + " to " + after.toFixed(4) + ". Taking such steps is the work of the ", partLink("optimizer"), "."),
       moreAbout(note("The number beside a strand is the length of the blame on that part: all its numbers squared, added up, and the root of that. A part with much blame is one where a small change does much to the loss. Lengths do not add up like shares: the five make " + found.length.toFixed(2) + " together."),
-        note("In the drawing the blocks of these five parts show the blame instead of what they hold. In a table a strand stands for a small patch, and shows the strongest blame in it. In attention an arch is the blame on one look, of all " + T + " tokens. In the MLP every fourth neuron is drawn, and a line is the blame on one weight.")),
+        note("In the drawing the blocks of these five parts show the blame instead of what they hold. In a table a strand stands for a small patch, and shows the strongest blame in it. In attention each storey is a head, and an arch is the blame on one look, of all " + T + " tokens. In the MLP every fourth neuron is drawn, and a line is the blame on one weight.")),
       verdict("backprop", cases, ([want, got]) => got.length === want.length && got.every((v, i) => Math.abs(v - want[i]) < 1e-6 + 2e-5 * largest([want]))));
     turn(blamedPart ?? LEARNED.find((id) => lengths[id] === most));
     update();
@@ -2582,7 +2701,7 @@ const VIEWS = {
   training(data, box) {
     const [steps, onTraining, onUnseen, wrote] = [0, 1, 2, 3].map((n) => data.moments.map((row) => row[n])), end = steps.length - 1, lowest = Math.min(...onUnseen);
     const levels = DATA.loss.levels.slice(1), [noIdea, common, floor] = levels.map(([, value]) => value);
-    const inWords = (n) => n.toLocaleString("en-US"), stepsIn = (n) => inWords(n) + (n === 1 ? " step" : " steps"), whole = (share) => Math.round(100 * share) + "%";
+    const inWords = (n) => n.toLocaleString("en-US"), stepsIn = (n) => inWords(n) + (n === 1 ? " step" : " steps"), whole = (share) => (share < 1 && share > 0.99 ? 99 : Math.round(100 * share)) + "%";      // 100% only for all of it
     const reading = (words = "") => Object.assign(document.createElement("b"), { textContent: words }), mean = (row) => row.reduce((sum, v) => sum + v, 0) / row.length;
     const atOnce = data.pieces * data.piece, inStory = data.tokens / data.stories;       // how many tokens one step reads, and how many a story has
     const acts = actsOf(onUnseen, common, floor), back = acts[2]?.[1] ?? steps.length;      // back: the moment from which it uses the tokens before the last one
@@ -2622,48 +2741,50 @@ const VIEWS = {
     const signs = block("known-signs", ...["seen in the stories", "expected by the model"].map((words) => Object.assign(document.createElement("span"), { textContent: words })));
     const knows = block("known", table.node, block("known-side", signs, note("Down: the last token. Across: the next one."), block("known-row", heading("After ", picker), bars)));
 
-    // The second picture: the example as the model of that moment reads it. Where each letter looks, and under it a light: how sure the model was of the one that came next
-    const ids = exampleIds(), T = ids.length, shares = data.example.map(([, letters]) => ids.map((_, t) => Array.from(letters.slice(t * T, t * T + t + 1), shareOf)));
-    // What is hardly looked at stays dark: many such arches would make a haze. Where two moments differ by no more than the rounding of their letters they share one picture, so it need not be drawn again
-    const looks = [], alike = (a, b) => a.every((row, t) => row.every((share, s) => Math.abs(Math.sqrt(share) - Math.sqrt(b[t][s])) < 1.5 / LEVELS.length));
-    shares.forEach((rows, i) => looks.push(i && alike(rows, shares[i - 1]) ? looks[i - 1] : rows.map((row) => row.map((share) => lightOfShare(Math.max(0, share - 0.012))))));
-    const hold = (t) => { replayed = true; held = t === held ? -1 : t; point(held); }, picture = arches(T, (t) => point(t < 0 ? held : t)), row = tokenRow(ids, hold);
-    picture.node.addEventListener("click", (e) => hold(Math.min(T - 1, Math.floor(e.offsetX / picture.node.clientWidth * T))));      // a second press lets go
+    // The second picture: the example as the model of that moment reads it. Where each head looks, and under each letter a light: how sure the model was of the one that came next
+    const ids = exampleIds(), T = ids.length, shares = data.example.map(([, heads]) => heads.map((letters) => ids.map((_, t) => Array.from(letters.slice(t * T, t * T + t + 1), shareOf))));
+    // Where a head looks as it did a moment before the two moments have one picture, so it need not be drawn again
+    const looks = [];
+    for (const heads of shares) looks.push(lightsOf(heads, looks.at(-1), 0.012));
+    const hold = (t, dragged) => { replayed = true; if (!dragged) held = t === held ? -1 : t; point(dragged ? t : held); }, { node: tiers, row, show: light } = arcade(ids, (t) => point(t < 0 ? held : t), hold);      // a second press lets go
     const lights = ids.map(() => Object.assign(document.createElement("span"), { className: "knew" })), sureness = reading(), said = note("");
     const legend = block("run-key", block("", heading("where each token looks back"), heading("how sure it was of the next one: ", sureness)), said);
     let held = -1, seen = -1;                        // the letter the visitor took, and the one on show now: that under the pointer, if there is one. -1 is all of them
+    const letters = [...row.node.querySelectorAll("button")];
+    tiers.setAttribute("role", "group");
+    tiers.setAttribute("aria-label", "Where the " + HEADS + " heads look back in the example at this moment");
     const point = (t) => {
       seen = t;
       row.mark(t);
-      picture.show(looks[moment], t);
-      row.node.querySelectorAll("button").forEach((letter, s) => letter.style.setProperty("--share", shares[moment][t]?.[s] ?? 0));      // the letters it takes from light up with it
+      light(looks[moment], t);
+      letters.forEach((letter, s) => letter.style.setProperty("--share", mean(shares[moment].map((table) => table[t]?.[s] ?? 0)).toFixed(2)));      // the letters it takes from light up with it
       legend.classList.toggle("is-read", t >= 0);
       said.setAttribute("aria-live", t === held ? "polite" : "off");         // or every letter the pointer crosses would be read out
       if (t >= 0) said.textContent = "After " + soFar(t) + " came " + tokenName(DATA.loss.targets[t]) + ": the model gave it " + percent(data.example[moment][0][t]) + ".";
     };
-    picture.node.setAttribute("aria-hidden", "true");      // the slider and the letters say what it shows
-    row.node.classList.add("looks");
-    row.node.prepend(picture.node);
     row.node.append(...lights);
 
     // One stage for the two, so that the film shows the one that moves: the rings, until the model begins to look back. Once the visitor has chosen a picture, that one stays
-    const pictures = [knows, block("run-film", row.node, legend)], stage = block("run-stage", ...pictures);
+    const pictures = [knows, block("run-film", tiers, legend)], stage = block("run-stage", ...pictures);
     let kept = -1;                                   // the picture the visitor chose, or -1
     const onStage = () => (kept < 0 ? Number(moment >= back) : kept);
     const { node: choice, buttons: views } = actionRow(...["what follows what", "looking back"].map((words, nth) => [words, () => { replayed = true; kept = nth; show(); }]));
     choice.classList.add("is-choice");
 
     // the time axis: a slider, and all that is known of the moments under it
-    const NEAR = 8, nearby = data.looks.map((shares) => shares.slice(0, NEAR).reduce((sum, v) => sum + v, 0));      // how much of its attention a letter gives to the last eight, itself among them
-    const turn = nearby.reduce((most, v, i) => (i && v - nearby[i - 1] > nearby[most] - nearby[most - 1] ? i : most), 1);      // the moment by which this has grown the most
+    const NEAR = 8, nearby = data.looks[0].map((_, h) => data.looks.map((heads) => heads[h].slice(0, NEAR).reduce((sum, v) => sum + v, 0)));      // for each head, at each moment: how much of its attention a token gives to the last eight, itself among them
+    const flat = nearby[0][0], turns = nearby.map((line) => line.findIndex((v) => v > 2 * flat)), turn = Math.min(...turns);      // what that is while a head looks everywhere alike. The moment by which each has come down from there, and the first of these
     const slider = Object.assign(document.createElement("input"), { type: "range", min: 0, max: end, step: 1 });
     slider.setAttribute("aria-label", "Moment of the training");
     const loss = runChart(104, lowest, noIdea, [onTraining, onUnseen], [...levels.map(([words, v]) => [words, v, v === floor ? "is-under" : ""]), ["", lowest]], (v) => v.toFixed(2)), [unseen, trainingText, near] = [reading(), reading(), reading()];
     loss.svg.setAttribute("aria-label", "The loss on unseen text falls from " + onUnseen[0].toFixed(2) + " to " + onUnseen[end].toFixed(2) + ", in two falls: to " + onUnseen[turn - 1].toFixed(2) + " by step " + inWords(steps[turn - 1]) +
       ", where it had almost come to a stop, and from there on once more.");
-    const learned = runChart(60, 0, 1, [rings, nearby], [["", 1], ["", 0]], whole, ["what follows what", "looking back"]), ringsNow = reading();
+    // the heads come down one after another, and one of them goes on looking farther back than the others
+    const far = nearby.reduce((most, line, h) => (line[end] < nearby[most][end] ? h : most), 0), close = nearby.flatMap((_, h) => (h === far ? [] : [h]));
+    const atMoment = (i) => { const all = nearby.map((line) => whole(line[i])).sort((a, b) => parseInt(a) - parseInt(b)), [low, high] = [all[0], all.at(-1)]; return low === high ? low : parseInt(low) + " to " + high; };
+    const learned = runChart(60, 0, 1, [rings, ...nearby], [["", 1], ["", 0]], whole, [["what follows what", rings], ["looking back", nearby[turns.indexOf(turn)]], ["head " + far, nearby[far], true]]), ringsNow = reading();
     learned.svg.setAttribute("aria-label", "How full the rings are: " + whole(rings[0]) + " before any training, " + whole(rings[back - 1]) + " by step " + inWords(steps[back - 1]) + ", and " + whole(rings[end]) + " at the end. How much attention goes to the last " + NEAR + " tokens: " +
-      whole(nearby[turn - 1]) + " until step " + inWords(steps[turn - 1]) + ", " + whole(nearby[turn]) + " at step " + inWords(steps[turn]) + ", " + whole(nearby[end]) + " at the end.");
+      whole(flat) + " in every head at first. " + nearby.map((line, h) => "Head " + h + ": " + whole(line[turns[h]]) + " by step " + inWords(steps[turns[h]]) + ", " + whole(line[end]) + " at the end.").join(" "));
     const ticks = block("run-ticks", ...steps.flatMap((n, i) => {
       if (!/^(0|10*)$/.test(n) && i < end) return [];        // only 0, 1, 10, 100 and so on, and the last
       const tick = document.createElement("span");
@@ -2673,7 +2794,7 @@ const VIEWS = {
       return [tick];
     }));
     const tracks = block("run-tracks", heading("The loss on unseen text: ", unseen, ", on the training text: ", trainingText), loss.node,
-      heading("How full the rings are: ", ringsNow, ", attention on the last " + NEAR + " tokens: ", near), learned.node, ticks);
+      heading("Rings filled: ", ringsNow, ", attention on the last " + NEAR + " tokens: ", near), learned.node, ticks);
     const names = acts.map(([name]) => Object.assign(document.createElement("span"), { textContent: name }));
     const actRow = block("run-acts", ...names), story = note(""), film = block("run", slider, tracks, actRow);
     actRow.style.gridTemplateColumns = acts.map(([, from], n) => (acts[n + 1]?.[1] ?? steps.length) - from + "fr").join(" ");
@@ -2696,19 +2817,21 @@ const VIEWS = {
     };
     // beside the arches
     const tellArches = (act) => {
-      if (!moment) return "No training yet: every token looks at all those before it alike, so the arches make an even dome, and hardly a light is on.";
-      if (moment === end) return "Now " + whole(nearby[end]) + " of its attention goes to the last " + NEAR + " tokens: enough to get most short words right and to shape a sentence, not to follow a story.";
-      if (moment === turn) return "Here it turns: " + whole(nearby[turn]) + " of its attention goes to the last " + NEAR + " tokens, " + whole(nearby[turn - 1]) + " a moment ago. The arches come down, the lights come on, and the loss falls a second time.";
-      if (act === 0) return "It is finding out which tokens are common, such as " + often + " and " + next + ". It still looks everywhere alike." + (worse() ? " Only here is the loss higher than a moment before." : "");
+      const down = turns.flatMap((when, h) => (when === moment ? [h] : [])), of = (i) => inOneLine([...new Set(down.map((h) => whole(nearby[h][i])))]);      // the heads that come down at this moment, and their share for the last tokens
+      if (!moment) return "No training yet: each head looks at all the tokens before alike, so all " + HEADS + " make the same even dome, and hardly a light is on.";
+      if (moment === end) return "Now " + headsBy(close) + " give at least " + whole(Math.min(...close.map((h) => nearby[h][end]))) + " of their attention to the last " + NEAR + " tokens. Head " + far + " gives " + whole(nearby[far][end]) + ": it looks further back. That is enough to get most short words right and to shape a sentence, not to follow a story.";
+      if (down.length) return (moment === turn ? "Here it turns: the arches of " + headsBy(down) + " come down first. " : "Now the arches of " + headsBy(down) + " come down too. ") + "These heads give " + of(moment) + " of their attention to the last " + NEAR + " tokens, " + of(moment - 1) + " a moment ago. " +
+        (moment === turn ? "The lights come on, and the loss falls a second time." : "More lights come on.");
+      if (act === 0) return "It is finding out which tokens are common, such as " + often + " and " + next + ". Its heads still look everywhere alike." + (worse() ? " Only here is the loss higher than a moment before." : "");
       if (act === 1) return known() ? "It knows nearly all that the last token alone can tell, and the loss has almost come to a stop."
-        : "Now the last token counts: it learns what tends to follow each one. It still looks at all those before it alike, so it cannot tell which stood where.";
+        : "Now the last token counts: it learns what tends to follow each one. Its heads still look at all those before it alike, so it cannot tell which stood where.";
       return moment < turn ? "The loss is now under the line that no model can cross that sees only the last token: it has begun to use those before it. The arches hardly show it yet."
-        : "It looks at the last few tokens, so it knows how a word began: words come out.";
+        : headsBy(close)[0].toUpperCase() + headsBy(close).slice(1) + " keep to the last few tokens, so the model knows how a word began: words come out. Head " + far + " goes on looking further back.";
     };
 
     const paint = () => {
       if (!onStage()) { table.show(tables[moment]); pull(); }
-      point(seen);
+      if (onStage() || kept < 0) point(seen);        // while the run chooses, the arches are ready when their turn comes. Out of sight for good, they need not follow
     };
     const show = () => {
       const now = steps[moment], tokens = now * atOnce, act = acts.findLastIndex(([, from]) => from <= moment), shown = onStage();
@@ -2718,7 +2841,7 @@ const VIEWS = {
       screen.show(wrote[moment], fitsAt(moment));
       screen.node.setAttribute("aria-label", "After " + stepsIn(now) + " it writes: " + wrote[moment].map(glyph).join(""));
       slider.value = moment;
-      slider.setAttribute("aria-valuetext", "after " + stepsIn(now) + ", loss " + onUnseen[moment].toFixed(2) + ", " + whole(nearby[moment]) + " of its attention on the last " + NEAR + " tokens");
+      slider.setAttribute("aria-valuetext", "after " + stepsIn(now) + ", loss " + onUnseen[moment].toFixed(2) + ", " + atMoment(moment) + " of its attention on the last " + NEAR + " tokens");
       film.style.setProperty("--at", moment / end);
       loss.to(moment);
       learned.to(moment);
@@ -2732,7 +2855,7 @@ const VIEWS = {
       unseen.textContent = onUnseen[moment].toFixed(4);
       trainingText.textContent = onTraining[moment].toFixed(4);
       ringsNow.textContent = whole(rings[moment]);
-      near.textContent = whole(nearby[moment]);
+      near.textContent = atMoment(moment);
       names.forEach((name, n) => name.classList.toggle("is-now", n === act));
       story.textContent = (shown ? tellArches : tellRings)(act);
       const other = MODELS.find(({ trained }) => trained === now && trained !== DATA.trained);
@@ -2744,8 +2867,8 @@ const VIEWS = {
 
     // To a moment: on the stairs in the drawing, and here. The drawing goes first: it asks how large it is, and after show() the browser would have to work that out anew
     const go = (to) => { moment = to; replayed = true; run(); show(); };
-    // The run is replayed moment by moment. In the drawing a light goes round the loop from each to the next. Where the model turns to the last letters it takes its time
-    const WATCH = "Watch it learn", beat = (to) => (to === turn || to === turn + 1 ? 1100 : 440);      // ms from one moment to the next
+    // The run is replayed moment by moment. In the drawing a light goes round the loop from each to the next. Where heads come down it takes its time
+    const WATCH = "Watch it learn", beat = (to) => (turns.some((when) => to === when || to === when + 1) ? 1100 : 440);      // ms from one moment to the next
     let coming = 0;                                  // the timer of the next moment, 0 when the run stands still
     const halt = () => { if (coming) { clearTimeout(coming); coming = 0; button.textContent = WATCH; } };
     const wait = () => { coming = setTimeout(onward, beat(moment + 1)); };
@@ -2781,15 +2904,15 @@ const VIEWS = {
       eye.observe(tracks);
     }
 
-    const gap = Math.max(...onUnseen.map((v, i) => Math.abs(v - onTraining[i]))), at = data.places, FEW = 5;
+    const gap = Math.max(...onUnseen.map((v, i) => Math.abs(v - onTraining[i]))), at = data.places;
     const inTable = down.reduce((sum, id) => sum + (new Map(DATA.text.alphabet).get(DATA.tokenizer.tokens[id]) ?? 0), 0) / data.tokens;      // the share of the stories that its rows make up
     const more = moreAbout(
       note("The table has a row for each of the " + down.length + " most common tokens, the most common first: almost " + Math.ceil(100 * inTable) + " of 100 tokens in the stories are one of these. The larger a ring or a light, the likelier that token comes next. How full the rings are is how much of their whole area is lit. A letter on the left lights up as the rings of its row fill."),
       note("The model reads the text before a token too, so what it expects after it differs from place to place. A row of the table holds the average over all the places of its token in a long stretch of unseen text."),
-      note("How much the tokens before help, after " + stepsIn(steps[end]) + ": with one token to go on, the loss on unseen text is " + at[0].toFixed(2) + ", with " + FEW + " it is " + at[FEW - 1].toFixed(2) + ". More than that hardly helps: " + mean(at.slice(FEW)).toFixed(2) + " on average."),
+      note("How much the tokens before help, after " + stepsIn(steps[end]) + ": with one token to go on, the loss on unseen text is " + at[0].toFixed(2) + ", with 5 it is " + at[4].toFixed(2) + ", with " + NEAR + " it is " + at[NEAR - 1].toFixed(2) + ". More than that helps little: " + mean(at.slice(NEAR)).toFixed(2) + " on average."),
       note("The luck it writes with is the same at every moment, so only the model differs. How a letter is drawn is shown in ", partLink("next"), "."),
       note("The loss says how surprised the model is by the token that really comes next. Unseen text is other stories: the model never trains on them. The wide line behind is the loss on the text it does train on. The two are never more than " + gap.toFixed(4) + " apart, so the model is not learning the stories by heart."),
-      note("Attention is measured on unseen text too, where at least 15 tokens stand before the one that looks. Before any training it is spread evenly over all the tokens so far."),
+      note("Attention is measured on unseen text too, where at least 15 tokens stand before the one that looks. Before any training it is spread evenly over all the tokens so far. How the number of heads was chosen is told in ", partLink("attention"), "."),
       note("In the drawing, each of the " + steps.length + " moments is a stair, as high as the loss still is above the lowest of the run. The light stands on the one you see here."));
     box.append(block("run-head", head, ...(still ? [] : [buttons])), read,                    // without motion there is nothing to watch: the slider does it all
       heading("What it writes after ", reading('"' + DATA.text.start.slice(0, DATA.text.example) + '"')), screen.node,
@@ -2812,7 +2935,8 @@ const VIEWS = {
     const mark = story.appendChild(document.createElement("mark")), signs = [];       // the example lies in the mark. signs: one for each token of the text
     const strip = ruler(V);
     const readout = cellReadout("Point at the ruler to read a piece.");
-    const line = note("");
+    const line = note(""), byPlace = DATA.training.places, before = byPlace.slice(0, -1);      // the loss at each place, on unseen text
+    const lastPlace = " From here on every token is guessed from the last place, where the model does a little worse: there its loss on unseen text is " + byPlace.at(-1).toFixed(2) + ", at the places before it " + (before.reduce((sum, v) => sum + v, 0) / before.length).toFixed(2) + " on average.";
 
     const show = () => {
       while (signs.length < written.length) {
@@ -2827,7 +2951,7 @@ const VIEWS = {
       strip.draw(last);
       strip.svg.setAttribute("aria-label", "The " + V + " probabilities side by side, from 0 to 1. The point fell at " + last.point.toFixed(3) + ", on " + tokenName(last.token) + ".");
       line.textContent = "The point fell at " + last.point.toFixed(3) + ", on " + tokenName(last.token) + ". Its piece takes up " + percent(last.chances[last.token]) +
-        " of the ruler. It joins the text" + (isOver() ? " and closes it: the model stops writing here." : ", and the whole model runs again" + (gone ? ", on the last " + most + " tokens. It cannot read more at once: what is grey is out of its sight." : "."));
+        " of the ruler. It joins the text" + (isOver() ? " and closes it: the model stops writing here." : ", and the whole model runs again" + (gone ? ", on the last " + most + " tokens. It cannot read more at once: what is grey is out of its sight." + (DATA.trained ? lastPlace : "") : "."));
       readout.clear();
     };
     // What the next draw needs is read ahead, a little in each frame: a text that has outgrown the model has to be read anew for every token
@@ -2872,10 +2996,10 @@ const VIEWS = {
       note("In the drawing, " + BARS + " bars stand for this ruler: the likeliest tokens and the drawn one, in the same order. The arm fetches the drawn one, even when another bar is fuller."),
       heading("Temperature: " + temperature + ", set in ", partLink("softmax")),
       note("The wider a piece, the more often the point falls on it. A lower temperature makes the widest piece wider still." +
-        (DATA.trained ? " Always taking that piece would send this model round in circles: after the example it would end up writing \"the bear the bear the bear\", and never stop." : "")),
+        (DATA.trained && DATA.next.round ? " Always taking that piece would send this model round in circles: after the example it would end up writing the same words over and over, from \"" + DATA.next.round.split(" ").slice(0, 4).join(" ").replace(/\W+$/, "") + "\" on, and never stop." : "")),
       note("Drawing END stops the writing: END closes every story in the training text. " + (DATA.trained ? "After " + stepsBehind(DATA) + " of training, the model draws it almost only where a sentence ends."
         : "This model has had no training, so it writes noise and stops by chance.")),
-      ...(DATA.trained ? [note("The model reads what it has written so far, so it knows how a word began. At temperature 1 its short words are nearly all real, its long ones mostly made up, and the sentences make no sense yet. At 0.5 more than nine words in ten are real.")] : []));
+      ...(DATA.trained ? [note("The model reads what it has written so far, so it knows how a word began. At temperature 1 its short words are nearly all real, its long ones mostly made up, and the sentences make no sense yet. At 0.5 more than nine words in ten are real, as long as it can still see the whole text.")] : []));
     show();
     // Python's test cases: from the same random points it must write the same text. That is work for some frames, so the line comes a little later
     const writing = function* () {

@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from prepare import DATA
-from train import BATCH_SIZE, CHECKPOINTS, CONTEXT, LEARNING_RATE, MAX_NORM, MOMENTS, RUN, evaluate, fit
+from train import BATCH_SIZE, CHECKPOINTS, CONTEXT, LEARNING_RATE, MAX_NORM, MOMENTS, N_HEAD, RUN, evaluate, fit
 from wgpt.attention import Attention
 from wgpt.embedding import Embedding
 from wgpt.linear import Linear
@@ -33,6 +33,10 @@ LEVELS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_"    #
 STEPS = ((0.1, 1), (0.1, 10), (0.3, 1), (1, 1))     # step sizes and how many steps: the page takes these too and must land where we do. One text alone gives a far longer blame than a batch of training, so on the example even these are big steps
 PIECES = 1_563              # how many pieces of the unseen text each moment of the run is measured on: the same ones evaluate reads for the loss
 BACK = 16                   # how far back the looks of attention are followed: at the token itself, and at the 15 before it
+NEAR = 8                    # what counts as near: the token itself and the 7 before it
+TRIED = (1, 2, 4, 8)        # the numbers of heads a whole run was made with, to choose from. train.py keeps each run under its own name: heads-1, heads-2, ...
+COST = {1: 0.8, 2: 1, 4: 1.4, 8: 2.2}     # how long a step of training takes with so many heads, with 2 heads as 1. Measured three times over, with nothing else running
+LUCK = 0.024                # how far apart three runs came to lie that differ only in their random start: the model with one head, on unseen text after 31,623 steps (1.2448, 1.2560 and 1.2690). One run cannot tell apart what differs by less
 
 
 def link(thing):
@@ -92,7 +96,7 @@ first = train[:4096]                                                       # mor
 story = tokenizer.decode(first[:int(np.argmax(first == 0))])               # everything before its end marker
 assert len(story) > EXAMPLE, "the first story is missing or shorter than the example"
 
-config = Config(vocab_size=tokenizer.vocab_size, context=CONTEXT)
+config = Config(vocab_size=tokenizer.vocab_size, context=CONTEXT, n_head=N_HEAD)
 pairs = follows(train, config.vocab_size)                                  # how often each token follows each other one, over the whole training text
 
 # ---- the training run that train.py kept: the model at each of its moments ----
@@ -101,45 +105,72 @@ run = np.load(CHECKPOINTS / f"{RUN}.npz")
 assert run["steps"].tolist() == list(MOMENTS), "the kept run is not the one train.py makes now: run train.py again"
 
 
-def model_at(moment):
-    """The model as it was at one moment of the training run."""
-    model = GPT(config, np.random.default_rng(SEED))
+def model_at(moment, kept=run, heads=N_HEAD):
+    """The model as it was at one moment of a training run: the run the page shows, unless another kept run is given, with its number of heads."""
+    model = GPT(Config(vocab_size=config.vocab_size, context=CONTEXT, n_head=heads), np.random.default_rng(SEED))
     for n, (layer, name) in enumerate(model.parameters()):
-        getattr(layer, name)[...] = run[f"table{n}"][moment]               # the copy kept of each table, in the order train.py kept them
+        getattr(layer, name)[...] = kept[f"table{n}"][moment]              # the copy kept of each table, in the order train.py kept them
     return model
 
 
-# ---- the run itself, moment by moment: the two losses, what the model wrote then, and what it did on unseen text and on the example ----
+# ---- what a model does on unseen text ----
 unseen = np.array(valid[:PIECES * CONTEXT + 1])
 read, came = unseen[:-1].reshape(PIECES, CONTEXT), unseen[1:].reshape(PIECES, CONTEXT)     # (pieces, T): what the model reads, and the token that came after each one
+
+
+def on_unseen(model):
+    """A model reads the unseen pieces. Gives what it expects after each token (V, V), its loss at each place of a piece (T,), and where each of its heads looks (H, BACK)."""
+    after = np.zeros((config.vocab_size, config.vocab_size))               # after[a, b]: the chance the model gave to b after a, added up over every place where a stands
+    surprise_at = np.zeros(CONTEXT)                                        # its surprise at the token that came, added up for each place in a piece
+    look = np.zeros((model.attention.n_head, BACK))                        # for each head, the share of attention a token gave to itself, to the token before it, to the one before that, ...
+    for i in range(0, PIECES, BATCH_SIZE):                                 # a batch of pieces at a time, so it needs little memory
+        x, y = read[i:i + BATCH_SIZE], came[i:i + BATCH_SIZE]              # (B, T)
+        chances = softmax(model.forward(x))                                # (B, T, V)
+        for token in range(config.vocab_size):
+            after[token] += chances[x == token].sum(axis=0)                # (V,): what it expected at every place where this token stands
+        right = np.take_along_axis(chances, y[..., None], axis=-1)         # (B, T, 1): at each place, the chance it gave to the token that came
+        surprise_at -= np.log(right[..., 0]).sum(axis=0)                   # (T,)
+        for t in range(BACK - 1, CONTEXT):                                 # the places with at least 15 tokens before them
+            recent = model.attention.shares[:, :, t, t - BACK + 1:t + 1]   # (B, H, BACK): what the token at place t takes, in each head, from the tokens up to it, itself last
+            look += recent[:, :, ::-1].sum(axis=0)                         # turned round: itself first, then one back, two back, ...
+    expects = after / np.maximum(after.sum(axis=1, keepdims=True), 1)      # (V, V): a row for the token before, in it the chance of each token after, on average. The chances at one place add up to 1, so a row of `after` adds up to how often its token stands in the text
+    by_place = surprise_at / PIECES                                        # (T,): the loss at each place of a piece. At place 0 the model has one token to go on, at place 127 it has 128
+    return expects, by_place, look / (PIECES * (CONTEXT - BACK + 1))       # the looks on average
+
+
+# ---- the run itself, moment by moment: the two losses, what the model wrote then, and what it did on unseen text and on the example ----
 moments, tables, looks, example = [], [], [], []
 for moment, steps in enumerate(run["steps"]):
     then = model_at(moment)
     wrote = then.generate(train[:EXAMPLE], 60, np.random.default_rng(WRITING_SEED))[EXAMPLE:]       # the same seed every time: the same luck, another model
     moments.append([int(steps), round(float(run["train_loss"][moment]), 4), round(float(run["valid_loss"][moment]), 4), wrote.tolist()])
 
-    after = np.zeros((config.vocab_size, config.vocab_size))               # after[a, b]: the chance the model gave to b after a, added up over every place where a stands
-    surprise_at = np.zeros(CONTEXT)                                        # its surprise at the token that came, added up for each place in a piece
-    look = np.zeros(BACK)                                                  # the share of attention a token gave to itself, to the token before it, to the one before that, ...
-    for i in range(0, PIECES, BATCH_SIZE):                                 # a batch of pieces at a time, so it needs little memory
-        x, y = read[i:i + BATCH_SIZE], came[i:i + BATCH_SIZE]              # (B, T)
-        chances = softmax(then.forward(x))                                 # (B, T, V)
-        for token in range(config.vocab_size):
-            after[token] += chances[x == token].sum(axis=0)                # (V,): what it expected at every place where this token stands
-        right = np.take_along_axis(chances, y[..., None], axis=-1)         # (B, T, 1): at each place, the chance it gave to the token that came
-        surprise_at -= np.log(right[..., 0]).sum(axis=0)                   # (T,)
-        for t in range(BACK - 1, CONTEXT):                                 # the places with at least 15 tokens before them
-            recent = then.attention.shares[:, t, t - BACK + 1:t + 1]       # (B, BACK): what the token at place t takes from the tokens up to it, itself last
-            look += recent[:, ::-1].sum(axis=0)                            # turned round: itself first, then one back, two back, ...
-    tables.append(after / np.maximum(after.sum(axis=1, keepdims=True), 1))     # (V, V): a row for the token before, in it the chance of each token after, on average. The chances at one place add up to 1, so a row of `after` adds up to how often its token stands in the text
-    by_place = surprise_at / PIECES                                        # (T,): the loss at each place of a piece. At place 0 the model has one token to go on, at place 127 it has 128
-    looks.append(look / (PIECES * (CONTEXT - BACK + 1)))                   # (BACK,): on average
+    expects, by_place, look = on_unseen(then)
+    tables.append(expects)
+    looks.append(look)
     assert abs(by_place.mean() - run["valid_loss"][moment]) < 1e-4         # all places together give the loss that train.py kept for this moment
 
     chances = softmax(then.forward(train[None, :EXAMPLE]))[0]              # (T, V): the example, read by the model of this moment
     sure = chances[np.arange(EXAMPLE), train[1:EXAMPLE + 1]]               # (T,): the chance it gave to each token that really came
-    example.append([rounded(sure), as_letters(then.attention.shares[0])])  # and (T, T), who took how much from whom: row t is token t
+    example.append([rounded(sure), [as_letters(head) for head in then.attention.shares[0]]])     # and for each head (T, T), who took how much from whom: row t is token t
 assert all(len(row[3]) == 60 for row in moments), "a moment drew END and wrote less: try another WRITING_SEED"
+
+# ---- the number of heads: the same run made with other numbers of heads, for those that were kept ----
+tried = []
+for heads in TRIED:
+    if not (CHECKPOINTS / f"heads-{heads}.npz").exists():
+        continue                                                           # a run that was never made here is left out of the comparison
+    other = np.load(CHECKPOINTS / f"heads-{heads}.npz")
+    last_place = []                                                        # at each moment, the loss at the last place of a piece: the place no later token ever looks back at
+    for moment in range(len(other["steps"])):
+        _, its_places, its_looks = on_unseen(model_at(moment, other, heads))
+        assert abs(its_places.mean() - other["valid_loss"][moment]) < 1e-4     # the kept run read with its own number of heads gives its kept loss. With another number it would not
+        last_place.append(its_places[-1])
+    tried.append({"heads": heads,
+                  "cost": COST[heads],
+                  "loss": rounded(other["valid_loss"]),                    # on unseen text, at each moment of the run
+                  "last": rounded(np.array(last_place)),
+                  "near": rounded(its_looks[:, :NEAR].sum(axis=1))})       # `its_looks` is left from the last moment: at the end of the run, for each head, how much of its attention goes to the nearest tokens
 tables = np.array(tables)                                                  # (moments, V, V)
 often = pairs.sum(axis=1)                                                  # how often each token comes before another one in the training text
 counted = pairs / np.maximum(often[:, None], 1)                            # the same table counted in the stories: what the model is trying to reach
@@ -164,9 +195,28 @@ training = {                                                               # the
     "follows": [as_letters(table[among]) for table in tables],             # what follows what in the model, at each moment: what it expected after a token, on average over the unseen text
     "counted": as_letters(counted[among]),                                 # and in the stories
     "places": rounded(by_place),                                           # the loss at each place of a piece of unseen text, for the model at the end of the run
-    "looks": [rounded(row) for row in looks],                              # at each moment, how much attention a token gives to itself, and to each of the 15 tokens before it
-    "example": example,                                                    # at each moment, the example: the chance given to each token that came, and the shares of attention as letters
+    "looks": [rounded(row) for row in looks],                              # at each moment and for each head, how much attention a token gives to itself, and to each of the 15 tokens before it
+    "example": example,                                                    # at each moment, the example: the chance given to each token that came, and the shares of attention of each head as letters
+    "tried": tried,                                                        # the runs with other numbers of heads, beside this one: what the number of heads was chosen from
+    "luck": LUCK,                                                          # and how much of a difference between two of them is luck
 }
+
+
+def round_of(model, start, most=3_000):
+    """What a model writes when it always takes the likeliest token. Sooner or later it reads the same tokens a second time, and from there on it goes round for ever: this gives one round, as text. "" if it draws END first, or goes on too long without a round."""
+    text, read_at = list(start), {}
+    for _ in range(most):
+        recent = tuple(text[-CONTEXT:])                                    # what the model reads: the same tokens always lead to the same next one
+        if len(text) >= CONTEXT and recent in read_at:
+            around = tokenizer.decode(np.array(text[read_at[recent]:]))    # everything written since it first read just this
+            line = around.find("\n") + 1                                   # the page quotes its first words, so it begins where a line begins, if it has one
+            return around[line:] + around[:line]
+        read_at[recent] = len(text)
+        token = int(model.forward(np.array(recent)[None])[0, -1].argmax())
+        if token == 0:
+            return ""
+        text.append(token)
+    return ""
 
 
 def page_at(moment):
@@ -179,7 +229,7 @@ def page_at(moment):
     start = train[:EXAMPLE]                                                    # the example: the first tokens of the training text
     vectors = embedding.forward(start) + position.forward(np.arange(EXAMPLE))  # (T, C): for each token, its row of the embedding table plus the row of its place
     attended = vectors + attention.forward(vectors[None])[0]                   # (T, C): the same vectors once attention has added to them. It works on a batch of texts, so the example goes in as a batch of one
-    shares = attention.shares[0]                                               # (T, T): how much each token took from each token. Row t is token t
+    shares = attention.shares[0]                                               # (H, T, T): in each head, how much each token took from each token. Row t is token t
     after = attended + mlp.forward(attended)                                   # (T, C): and once the MLP has added to them too
     logits = unembedding.forward(after)                                        # (T, V): for each token, a score per possible next token
     assert np.allclose(logits, model.forward(start[None])[0], atol=1e-7)       # the same numbers the model gives in one go
@@ -190,6 +240,13 @@ def page_at(moment):
     measure = lambda text: float(loss.forward(model.forward(text[None, :-1]), text[None, 1:]))    # every token but the last is seen, every token but the first is an answer
     held = evaluate(model, valid)                                               # on text it will never train on: the same measurement the training run makes
 
+    def loss_without(head):
+        """The loss on unseen text with one head switched off: what it brings back is left out of what attention adds."""
+        other = copy.deepcopy(model)                                       # so that the model itself stays as it is
+        own = config.d_model // config.n_head                              # how many numbers of the mix are this head's
+        other.attention.out.weight[head * own:(head + 1) * own] = 0        # `out` reads them through these rows of its weights
+        return evaluate(other, valid)
+
     # ---- backprop: the blame on every number of the model, for the example ----
     ids, targets = train[None, :EXAMPLE], train[None, 1:EXAMPLE + 1]           # one text, and the same text one token further on
     before = loss.forward(model.forward(ids), targets)
@@ -199,6 +256,7 @@ def page_at(moment):
     lengths = [float(np.sqrt((getattr(layer, name + "_grad") ** 2).sum())) for layer, name in model.parameters()]     # how long the blame on each table is: the root of the sum of its squares
     length = clip_grad_norm(model.parameters(), np.inf)                         # and on all the tables together. With no cap, clip_grad_norm only measures
     layers = (("query", attention.query), ("key", attention.key), ("value", attention.value), ("out", attention.out))     # the four layers of attention, by the names they have there
+    firsts = range(0, config.d_model, config.d_model // config.n_head)         # the first number of each head: 0, 16, 32 and 48 with four heads
 
     # ---- the optimizer: real steps on the example ----
     def loss_after(rate, steps, cap=MAX_NORM):
@@ -285,13 +343,16 @@ def page_at(moment):
             "facts": [
                 ["numbers in", str(config.d_model)],
                 ["numbers out, added to the vector", str(config.d_model)],
+                ["heads", str(config.n_head)],
+                ["numbers of a query in each head", str(config.d_model // config.n_head)],
                 ["a token looks at", "itself and the tokens before it"],
                 ["numbers to learn", f"{sum(getattr(layer, name).size for layer, name in attention.parameters()):,}"],
             ],
             "sheets": 1,                                                       # of the attention blocks in the drawing, only the first exists so far
             # its four layers, each (C, C) and (C,): the weights and the biases that make the query, the key and the value of a token, and those that turn the mix it took into what is added to it
             **{name: {"weight": rounded(layer.weight, 6), "bias": rounded(layer.bias, 6)} for name, layer in layers},
-            "shares": rounded(shares, 6),                                      # (T, T): for the example, how much each token takes from each one. Row t is token t, and adds up to 1. The page works them out itself and must agree
+            "shares": rounded(shares, 6),                                      # (H, T, T): for the example and for each head, how much each token takes from each one. Row t is token t, and adds up to 1. The page works them out itself and must agree
+            "without": [round(loss_without(head), 4) for head in range(config.n_head)],    # the loss on unseen text with each head switched off in turn: what the model loses without it
         },
         "mlp": {
             "code": link(MLP),
@@ -379,14 +440,14 @@ def page_at(moment):
             "step": [round(float(before), 4), STEPS[0][0], round(loss_after(*STEPS[0]), 4)],     # the loss on the example now, the size of a small step, and the loss after one such step
             "lengths": [round(one, 6) for one in lengths],                     # how long the blame on each of the 16 tables is, in the order of GPT.parameters(). The page must find the same
             # the page works the blame out itself. It must agree on all biases, on the weights of one token, on the row of another and the row of a place, on the weights into and out of one neuron,
-            # and in each layer of attention on its biases and on the weights that make its first number
+            # and in each layer of attention on its biases and on the weights that make the first number of each head
             "checks": [["bias", 0, rounded(unembedding.bias_grad, 6)],
                        ["weights", int(targets[0, 1]), rounded(unembedding.weight_grad[:, targets[0, 1]], 6)],
                        ["rows", int(ids[0, 1]), rounded(embedding.weight_grad[ids[0, 1]], 6)],
                        ["places", 1, rounded(position.weight_grad[1], 6)],
                        ["hidden", neuron, rounded(mlp.hidden.weight_grad[:, neuron], 6)], ["hidden bias", 0, rounded(mlp.hidden.bias_grad, 6)],
                        ["out", neuron, rounded(mlp.out.weight_grad[neuron], 6)], ["out bias", 0, rounded(mlp.out.bias_grad, 6)],
-                       *([f"attention {name}", 0, rounded(layer.weight_grad[:, 0], 6)] for name, layer in layers),
+                       *([f"attention {name}", number, rounded(layer.weight_grad[:, number], 6)] for name, layer in layers for number in firsts),
                        *([f"attention {name} bias", 0, rounded(layer.bias_grad, 6)] for name, layer in layers)],
         },
         "optimizer": {
@@ -411,6 +472,7 @@ def page_at(moment):
             # the page writes with a copy of the model. From the same random points it must write what ours writes, and stop at END too: the points, the tokens
             "checks": [[np.random.default_rng(seed).random(40).tolist(),       # rng.choice takes one such point for each token it draws
                         model.generate(start, 40, np.random.default_rng(seed))[EXAMPLE:].tolist()] for seed in (0, 1, 2)],
+            "round": round_of(model, start),                                   # what it ends up writing over and over when it always takes the likeliest token
         },
     }
 

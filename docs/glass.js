@@ -43,12 +43,13 @@ const HOLDS = {
   // the tables and the grids, the same way round as in their views
   embedding: (data, nth, shown) => shown === "blame" ? blameOn(blame().embedding.table, 4, 3) : numbersIn(shown === "copy" ? practice.model.embedding.table : data.table, data.scale),
   position: (data, nth, shown) => shown === "blame" ? blameOn(blame().position.table, 8, 3) : numbersIn(shown === "copy" ? practice.model.position.table : data.table, placeScale()),
-  // The example as a line of letters, and over it where each token looks: an arch of light from every token it takes something from. Those of the picked token are the brightest. For backprop the arches are
-  // the blame on these looks, of all tokens alike: red where looking more would lower the loss, blue where looking less would.
+  // The heads as storeys, head 0 on top: on the sheets the numbers of a vector run from top to bottom, and each head has its own share of them. In each storey an arch of light goes from every token to those
+  // that take something from it. The arches of the picked token are the brightest. A head that the visitor has switched off is dark. For backprop the arches are the blame on these looks, of all tokens alike:
+  // red where looking more would lower the loss, blue where looking less would.
   attention(data, nth, shown) {
     const ids = exampleIds();
-    if (shown === "blame") { const { looks } = blame(), light = lightOfLook(blame().glare); return { ids, looks: looks.map((row) => row.map(light)), picked: -1, marked: true }; }
-    return { ids, looks: (shown === "copy" ? readText(ids, practice.model) : example()).map(({ shares }) => shares.map(lightOfShare)), picked: chosen };
+    if (shown === "blame") { const { looks, glare } = blame(), light = lightOfLook(glare); return { ids, looks: looks.map((table) => table.map((row) => row.map(light))), picked: -1, marked: true }; }
+    return { ids, looks: lightsOf(looksOf(shown === "copy" ? readText(ids, practice.model) : example())).map((table, h) => (silent.has(h) ? [] : table)), picked: chosen };
   },
   // nth: which of the sheets, from the left. The first holds the vectors as they go in, the second once attention and the MLP have added to them
   vectors(data, nth) {
@@ -277,36 +278,61 @@ function drawStrands(held, { thick, height, back, front, wall, strands, ends }) 
   return shift(at(-end, 0, 0));
 }
 
-// A line of letters along the foot of the face, and over it the arches of light, see HOLDS.attention. Each sets out from a token at the back of the glass and comes down at the one that takes from it, at the
-// front. The farther apart the two stand, the higher the arch. Those without light can be seen faintly: a token may look at any token before it, and never ahead.
+// The heads of attention as an arcade of four storeys at the face, and along its foot the text, see HOLDS.attention. The text comes in along the floors. On each an arch rises from every token that another takes
+// something from, and comes down at that other one, a little nearer to the face. The farther apart the two stand, the higher the arch: so a head that looks far back can be told from afar. Those without light
+// can be seen faintly: a token may look at any token before it, and never ahead.
 function drawArches({ ids, looks, picked, marked }, { thick, height, back, front, wall, strands, ends }) {
-  const one = (front - back - 2 * wall) / ids.length, FOOT = 0.5, x0 = 0.42, x1 = thick - 0.32, y = (t) => front - wall - (t + 0.5) * one, over = height - 0.45 - FOOT;
+  const one = (front - back - 2 * wall) / ids.length, FOOT = 0.5, x0 = thick - 0.62, x1 = thick - 0.24, y = (t) => front - wall - (t + 0.5) * one;
+  const storey = (height - 0.2 - FOOT) / looks.length, over = storey - 0.14, floor = (h) => FOOT + (looks.length - 1 - h) * storey;
   const arch = (ctx, s, t) => {
-    const top = FOOT + 4 / 3 * (0.3 + (over - 0.3) * ((t - s) / (ids.length - 1)) ** 0.62), lean = 0.12 * (x1 - x0);       // a curve gets three quarters of the way to the points that pull it up
+    const top = 4 / 3 * (0.12 + (over - 0.12) * ((t - s) / (ids.length - 1)) ** 0.68), lean = 0.12 * (x1 - x0);       // a curve gets three quarters of the way to the points that pull it up
     ctx.beginPath();
-    ctx.moveTo(...at(x0, y(s), FOOT));
-    ctx.bezierCurveTo(...at(x0 + lean, y(s), top), ...at(x1 - lean, y(t), top), ...at(x1, y(t), FOOT));
+    ctx.moveTo(...at(x0, y(s), 0));
+    ctx.bezierCurveTo(...at(x0 + lean, y(s), top), ...at(x1 - lean, y(t), top), ...at(x1, y(t), 0));
     ctx.stroke();
+  };
+  // Draws a storey on the floor of each of these heads. Where it is the same for several it is drawn once, on the ground, and that picture is set on each floor
+  const build = (ctx, heads, draw) => {
+    const { a: fine, f: down } = ctx.getTransform(), up = (h) => at(0, 0, floor(h))[1];
+    ctx.save();
+    if (heads.length > 1) {
+      const free = Math.floor(fine * -at(0, 0, height - storey)[1]), once = Object.assign(document.createElement("canvas"), { width: ctx.canvas.width, height: ctx.canvas.height - free }).getContext("2d");      // free: a storey on the ground leaves so much room above it
+      once.setTransform(fine, 0, 0, fine, ctx.getTransform().e, down - free);
+      draw(once);
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.globalCompositeOperation = "lighter";
+      for (const h of heads) ctx.drawImage(once.canvas, 0, free + fine * up(h));
+    } else {
+      ctx.translate(0, up(heads[0]));
+      draw(ctx);
+    }
+    ctx.restore();
   };
   sleeping("arches", strands, () => {
     darken(strands, { thick, height, back, front }, 1);
-    strands.lineWidth = 0.6;
-    strands.strokeStyle = "rgba(184, 176, 255, 0.055)";
-    looks.forEach((row, t) => row.forEach((_, s) => arch(strands, s, t)));
+    build(strands, [...looks.keys()], (on) => {
+      on.lineWidth = 0.6;
+      on.strokeStyle = "rgba(184, 176, 255, 0.06)";
+      ids.forEach((_, t) => { for (let s = 0; s <= t; s++) arch(on, s, t); });
+      on.strokeStyle = "rgba(143, 124, 255, 0.24)";
+      ids.forEach((_, t) => line(on, at(wall, y(t), 0), at(x0, y(t), 0)));
+      on.strokeStyle = "rgba(198, 190, 255, 0.35)";
+      line(on, at(x1, front - wall, 0), at(x1, back + wall, 0));
+    });
   });
-  ends.save();
-  ends.globalCompositeOperation = "lighter";
-  // those of the picked token last, white and with a glow, over the others, which stay violet
-  const all = looks.flatMap((row, t) => row.map((light, s) => [light, s, t])).filter(([light]) => Math.abs(light) > 0.05).sort((a, b) => (a[2] === picked) - (b[2] === picked) || Math.abs(a[0]) - Math.abs(b[0]));
-  for (const [light, s, t] of all) {
-    const mine = t === picked, much = Math.abs(light) * (mine || picked < 0 ? 1 : 0.6), colour = rgb(betweenTokens(mine ? 1 : picked < 0 ? light : 0.3 * light, marked));
-    for (const [wide, seen] of [...(mine ? [[7 * much, 0.3]] : []), [0.6 + (mine ? 2 : 1.6) * much, 1]]) {
-      ends.lineWidth = wide;
-      ends.strokeStyle = see(colour, seen * much);
-      arch(ends, s, t);
+  for (const table of new Set(looks)) build(ends, [...looks.keys()].filter((h) => looks[h] === table), (on) => {
+    on.globalCompositeOperation = "lighter";
+    // Those of the picked token last, white and with a glow, over the others, which stay violet. What is hardly looked at stays dark: it would only make a haze
+    const lit = table.flatMap((row, t) => row.map((light, s) => [light, s, t])).filter(([light, , t]) => Math.abs(light) > (t === picked ? 0.05 : 0.12)).sort((a, b) => (a[2] === picked) - (b[2] === picked) || Math.abs(a[0]) - Math.abs(b[0]));
+    for (const [light, s, t] of lit) {
+      const mine = t === picked, much = Math.abs(light) * (mine || picked < 0 ? 1 : 0.6), colour = rgb(betweenTokens(mine ? 1 : picked < 0 ? light : 0.3 * light, marked));
+      for (const [wide, seen] of [...(mine ? [[6 * much, 0.3]] : []), [0.5 + (mine ? 1.7 : 1.3) * much, 1]]) {
+        on.lineWidth = wide;
+        on.strokeStyle = see(colour, seen * much);
+        arch(on, s, t);
+      }
     }
-  }
-  ends.restore();
+  });
   ids.forEach((id, t) => write(ends, glyph(id), [thick, y(t), 0.24], [0, -1, 0], [0, 0, -1], 1.5 * one, t === picked ? "#fff" : "rgba(214, 208, 255, 0.75)", "center"));
   return () => "";                                                          // the light stands still, and is seen as far as it has come: see sweep() in scene.js
 }

@@ -34,7 +34,7 @@ const PARTS = [
 
   { id: "attention", name: "attention", kind: "operation", takes: "vectors", gives: "vectors",
     line: "where each token looks back at those before it",
-    about: "The only part where one token learns anything of another. Each looks back at the tokens before it, takes the most from those that fit what it is looking for, and adds that to its own vector. So the model reads a text, and not just its last token." },
+    about: "The only part where one token learns anything of another. Each looks back at the tokens before it, through several heads at once. A head looks for something of its own, and takes the most from the tokens that fit it best. What all the heads bring back is added to the vector of the token. So the model reads a text, and not just its last token." },
 
   { id: "mlp", name: "MLP", kind: "operation", takes: "vectors", gives: "vectors",
     line: "where each token thinks alone",
@@ -87,8 +87,8 @@ const LINE = [
   ["position", 0.8, 3.0],
   ["vectors", 0.14, 4.0],
 
-  ["norm", 0.3, 4.0], ["attention", 2.4, 4.4], ["norm", 0.3, 4.0], ["mlp", 4.8, 5.6], ["vectors", 0.14, 4.0],   // block 1
-  ["norm", 0.3, 4.0], ["attention", 2.4, 4.4], ["norm", 0.3, 4.0], ["mlp", 4.8, 5.6], ["vectors", 0.14, 4.0],   // block 2
+  ["norm", 0.3, 4.0], ["attention", 1.6, 5.2], ["norm", 0.3, 4.0], ["mlp", 4.8, 5.6], ["vectors", 0.14, 4.0],   // block 1
+  ["norm", 0.3, 4.0], ["attention", 1.6, 5.2], ["norm", 0.3, 4.0], ["mlp", 4.8, 5.6], ["vectors", 0.14, 4.0],   // block 2
 
   ["norm", 0.3, 4.0],
   ["unembedding", 2.0, 4.8],

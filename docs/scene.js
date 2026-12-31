@@ -163,8 +163,8 @@ function fill(slice, id, box, nth, cut) {
   // machine while something moves. So they are kept: once for each model where they do not depend on the picked token, the blame in advance, see lightUp().
   // What the neurons do and where attention looks changes with the token, so of these two only the latest is kept. The optimizer's copy changes with every step: it is drawn each time.
   const learned = LEARNED.includes(id), kept = !learned ? [] : ["mlp", "attention"].includes(id) ? ["blame"] : ["own", "blame"], drawn = {}, keptNow = () => drawn[DATA.trained] ??= {};
-  let latest = [];                             // the latest one, after what it is of: the model and the token
-  const ownNow = () => { const of = DATA.trained + " " + chosen; if (latest[0] !== of) latest = [of, make("own")]; return latest[1]; };
+  let latest = [];                             // the latest one, after what it is of: the model, the token, and for attention the heads that are switched off
+  const ownNow = () => { const of = [DATA.trained, chosen, id === "attention" ? [...silent] : ""].join(" "); if (latest[0] !== of) latest = [of, make("own")]; return latest[1]; };
   const lamp = { id, strands, ends, move: null, lit: null, light() {       // lit: the model its light is for, by its steps of training
     const shown = showing(), { marked, move, place, blobs } = kept.includes(shown) ? keptNow()[shown] ??= make(shown) : learned && shown === "own" ? ownNow() : make(shown), there = lamp.move === move;
     lamp.move = move;
@@ -589,6 +589,10 @@ function select(id, turned = false) {
   active = find(id) || null;
   const moved = active !== before, fresh = moved || turned;
   inView = active ? [active.id, active.takes, active.gives] : [];
+  if (moved && silent.size) {                  // the visitor leaves attention with some of its heads switched off: they come on again
+    silent.clear();
+    light("attention");
+  }
   if (fresh) {                                 // light sets out through the part that was just chosen. With another model, or for a step of training, through all of them
     running = turned || active?.id === "training" ? lamps.map((lamp) => lamp.id) : [active?.id];
     beam = 0;
