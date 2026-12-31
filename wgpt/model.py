@@ -17,6 +17,7 @@ class Config:
     vocab_size: int             # how many tokens the model knows
     d_model: int = 64           # numbers per token: the width of the whole model
     context: int = 128          # how many tokens the model can read at once: the length of the pieces of text it trains on
+    n_head: int = 4             # how many heads attention has: each looks back in its own way
 
 
 class GPT:
@@ -25,7 +26,7 @@ class GPT:
         self.embedding = Embedding(config.vocab_size, config.d_model, rng)      # token id -> vector: what a token is
         self.unembedding = Linear(config.d_model, config.vocab_size, rng)       # vector -> one score per token
         self.mlp = MLP(config.d_model, rng)                                     # what each token works out alone and adds to its vector. Made after the two tables above, so they start as they did without it
-        self.attention = Attention(config.d_model, rng)                         # what each token takes from the tokens before it. Made after the three above, for the same reason
+        self.attention = Attention(config.d_model, config.n_head, rng)          # what each token takes from the tokens before it. Made after the three above, for the same reason
         self.position = Embedding(config.context, config.d_model, rng)          # place in the text -> vector: where a token stands. The same kind of table as the embedding, with a row for each place. Made last, for the same reason
 
     def forward(self, ids):

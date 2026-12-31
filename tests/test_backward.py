@@ -137,7 +137,7 @@ def test_embedding_backward_sums_shares_per_token():
 def test_model_backward_matches_finite_differences_on_all_202_numbers():
     """For a tiny float64 GPT (vocab 7, d_model 3, context 6) with all sixteen tables random and a batch with repeated tokens, every one of the 202 stored gradients equals its central difference within 1e-7, with some neurons firing and some silent, and attention doing something. The place no text reaches gets a zero position gradient."""
     rng = np.random.default_rng(6)
-    model = GPT(Config(vocab_size=7, d_model=3, context=6), rng)
+    model = GPT(Config(vocab_size=7, d_model=3, context=6, n_head=1), rng)
     for layer, name in model.parameters():
         setattr(layer, name, rng.standard_normal(getattr(layer, name).shape))
     assert sum(getattr(layer, name).size for layer, name in model.parameters()) == 202
@@ -149,7 +149,7 @@ def test_model_backward_matches_finite_differences_on_all_202_numbers():
 
     x = model.embedding.weight[ids] + model.position.weight[:5]
     x = x + model.attention.forward(x)
-    assert np.any(np.abs(model.attention.shares[:, 4, :] - 0.2) > 0.05)
+    assert np.any(np.abs(model.attention.shares[:, 0, 4, :] - 0.2) > 0.05)
     pre = x @ model.mlp.hidden.weight + model.mlp.hidden.bias
     assert (pre > 0).any() and (pre <= 0).any()
 
@@ -163,7 +163,7 @@ def test_model_backward_matches_finite_differences_on_all_202_numbers():
 
 def test_position_gradient_is_the_sum_over_the_texts():
     """Three copies of one text give the same position and embedding gradients as that one text alone. The loss averages over all predictions, so each copy gives a third of the total."""
-    cfg = Config(vocab_size=7, d_model=3, context=6)
+    cfg = Config(vocab_size=7, d_model=3, context=6, n_head=1)
 
     def fresh_model():
         model = GPT(cfg, np.random.default_rng(13))
@@ -184,7 +184,7 @@ def test_position_gradient_is_the_sum_over_the_texts():
 
 def test_model_backward_overwrites_previous_gradients():
     """After backward on batch A then batch B, each of the sixteen gradients equals that of a fresh, identically seeded model that only saw batch B."""
-    cfg = Config(vocab_size=11, d_model=4)
+    cfg = Config(vocab_size=11, d_model=4, n_head=2)
     rng = np.random.default_rng(7)
     ids_a, targets_a = rng.integers(0, 11, size=(2, 5)), rng.integers(0, 11, size=(2, 5))
     ids_b, targets_b = rng.integers(0, 11, size=(2, 5)), rng.integers(0, 11, size=(2, 5))
@@ -218,7 +218,7 @@ def test_default_float32_model_gradients_have_right_dtype_and_step_lowers_loss()
 def test_backward_leaves_weights_inputs_and_logits_unchanged():
     """backward does not change the sixteen tables, ids, targets, logits, or the grad it was given."""
     rng = np.random.default_rng(9)
-    model = GPT(Config(vocab_size=13, d_model=5), rng)
+    model = GPT(Config(vocab_size=13, d_model=5, n_head=1), rng)
     ids = rng.integers(0, 13, size=(2, 6))
     targets = rng.integers(0, 13, size=(2, 6))
     logits = model.forward(ids)
@@ -244,3 +244,39 @@ def test_loss_backward_follows_the_latest_forward():
     fresh = CrossEntropyLoss()
     fresh.forward(logits, targets)
     np.testing.assert_array_equal(criterion.backward(), fresh.backward())
+
+
+def test_model_backward_with_heads_matches_finite_differences_on_all_1007_numbers():
+    """For a tiny float64 GPT (vocab 7, d_model 8, context 6) with 2 and with 4 heads and all sixteen tables random, every one of the 1,007 stored gradients equals its central difference within 1e-6."""
+    for n_head in (2, 4):
+        rng = np.random.default_rng(17)
+        model = GPT(Config(vocab_size=7, d_model=8, context=6, n_head=n_head), rng)
+        for layer, name in model.parameters():
+            setattr(layer, name, rng.standard_normal(getattr(layer, name).shape) * 0.5)
+        ids = rng.integers(0, 7, size=(3, 5))
+        targets = rng.integers(0, 7, size=(3, 5))
+
+        def loss():
+            return CrossEntropyLoss().forward(model.forward(ids), targets)
+
+        _backward(model, ids, targets)
+        checked = 0
+        for layer, name in model.parameters():
+            stored = getattr(layer, name + "_grad")
+            np.testing.assert_allclose(stored, central_difference(loss, getattr(layer, name)), rtol=0, atol=1e-6)
+            checked += stored.size
+        assert checked == 1007
+
+
+def test_blame_reaches_every_head():
+    """With 2 heads, the blame on the query weights is larger than 1e-8 somewhere in the columns of head 0 and somewhere in the columns of head 1."""
+    rng = np.random.default_rng(18)
+    model = GPT(Config(vocab_size=7, d_model=8, context=6, n_head=2), rng)
+    for layer, name in model.parameters():
+        setattr(layer, name, rng.standard_normal(getattr(layer, name).shape) * 0.5)
+    ids = rng.integers(0, 7, size=(3, 5))
+    targets = rng.integers(0, 7, size=(3, 5))
+    _backward(model, ids, targets)
+    grad = model.attention.query.weight_grad
+    assert np.any(np.abs(grad[:, 0:4]) > 1e-8)
+    assert np.any(np.abs(grad[:, 4:8]) > 1e-8)

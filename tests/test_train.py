@@ -343,10 +343,18 @@ def test_memory_gauge_is_0_when_the_pressure_is_2_or_4(monkeypatch):
         assert train.memory_gauge() == 0
 
 
-def test_check_memory_passes_with_gauge_51(monkeypatch):
-    """With the usual settings and a Config of vocab 87, a gauge of 51 is enough, so check_memory returns None."""
-    monkeypatch.setattr(train, "memory_gauge", lambda: 51)
+def test_check_memory_passes_with_gauge_52(monkeypatch):
+    """With the usual settings (4 heads) and a Config of vocab 87, a gauge of 52 is enough, so check_memory returns None."""
+    monkeypatch.setattr(train, "memory_gauge", lambda: 52)
     assert train.check_memory(Config(vocab_size=87)) is None
+
+
+def test_check_memory_refuses_four_heads_with_gauge_51(monkeypatch):
+    """With the usual settings (4 heads) and a Config of vocab 87, a gauge of 51 is too low, and the message starts with 'not started'."""
+    monkeypatch.setattr(train, "memory_gauge", lambda: 51)
+    with pytest.raises(SystemExit) as info:
+        train.check_memory(Config(vocab_size=87))
+    assert info.value.code.startswith("not started")
 
 
 def test_check_memory_refuses_with_gauge_50_and_says_not_started(monkeypatch):
@@ -355,6 +363,16 @@ def test_check_memory_refuses_with_gauge_50_and_says_not_started(monkeypatch):
     with pytest.raises(SystemExit) as info:
         train.check_memory(Config(vocab_size=87))
     assert isinstance(info.value.code, str)
+    assert info.value.code.startswith("not started")
+
+
+def test_check_memory_with_one_head_passes_with_gauge_51(monkeypatch):
+    """With 1 head and a Config of vocab 87, a gauge of 51 is enough and a gauge of 50 is too low."""
+    monkeypatch.setattr(train, "memory_gauge", lambda: 51)
+    assert train.check_memory(Config(vocab_size=87, n_head=1)) is None
+    monkeypatch.setattr(train, "memory_gauge", lambda: 50)
+    with pytest.raises(SystemExit) as info:
+        train.check_memory(Config(vocab_size=87, n_head=1))
     assert info.value.code.startswith("not started")
 
 
@@ -382,39 +400,90 @@ def usual_sizes_with_gauge_100(monkeypatch):
     monkeypatch.setattr(train, "CONTEXT", 128)
 
 
-def test_check_memory_counts_the_mlp_neurons_when_they_are_the_widest(monkeypatch):
-    """With gauge 100 and the usual sizes, d_model 240 (4 x 240 = 960) passes, and d_model 241 (964) is refused with 'not started'."""
+def test_check_memory_says_how_much_the_run_would_take(monkeypatch):
+    """With the usual sizes and a gauge of 0 every run is refused, and the message gives the size of the run in GB."""
     usual_sizes_with_gauge_100(monkeypatch)
-    assert train.check_memory(Config(vocab_size=8, d_model=240)) is None
+    monkeypatch.setattr(train, "memory_gauge", lambda: 0)
+    for n_head, size in [(1, "0.16"), (2, "0.17"), (4, "0.19"), (8, "0.22"), (16, "0.28")]:
+        with pytest.raises(SystemExit) as info:
+            train.check_memory(Config(vocab_size=87, n_head=n_head))
+        assert info.value.code == f"not started: the run would take {size} GB and the memory gauge reads 0"
+
+
+def test_check_memory_counts_the_mlp_neurons_when_they_are_the_widest(monkeypatch):
+    """With gauge 100, the usual sizes and one head, d_model 236 passes and d_model 237 is refused, because the MLP neurons are then the widest."""
+    usual_sizes_with_gauge_100(monkeypatch)
+    assert train.check_memory(Config(vocab_size=8, d_model=236, n_head=1)) is None
     with pytest.raises(SystemExit) as info:
-        train.check_memory(Config(vocab_size=8, d_model=241))
+        train.check_memory(Config(vocab_size=8, d_model=237, n_head=1))
     assert info.value.code.startswith("not started")
 
 
 def test_check_memory_counts_the_vocabulary_when_it_is_the_widest(monkeypatch):
-    """With gauge 100 and the usual sizes, vocab 962 (d_model 64) passes, and vocab 963 is refused with 'not started'."""
+    """With gauge 100, the usual sizes and one head, a vocabulary of 946 passes and 947 is refused, because the vocabulary is then the widest."""
     usual_sizes_with_gauge_100(monkeypatch)
-    assert train.check_memory(Config(vocab_size=962, d_model=64)) is None
+    assert train.check_memory(Config(vocab_size=946, d_model=64, n_head=1)) is None
     with pytest.raises(SystemExit) as info:
-        train.check_memory(Config(vocab_size=963, d_model=64))
+        train.check_memory(Config(vocab_size=947, d_model=64, n_head=1))
     assert info.value.code.startswith("not started")
 
 
-def test_check_memory_counts_the_context_when_it_is_the_widest(monkeypatch):
-    """With gauge 100 and batch 64, a context of 350 passes and a context of 353 is refused with 'not started'. Without counting the context, the second run would pass."""
+def test_check_memory_counts_the_shares_of_every_head(monkeypatch):
+    """With gauge 100 and the usual sizes, 32 heads pass and 64 heads are refused, because the shares of all heads side by side grow with the head count."""
     usual_sizes_with_gauge_100(monkeypatch)
-    monkeypatch.setattr(train, "CONTEXT", 350)
-    assert train.check_memory(Config(vocab_size=8, d_model=64)) is None
-    monkeypatch.setattr(train, "CONTEXT", 353)
+    assert train.check_memory(Config(vocab_size=87, n_head=32)) is None
     with pytest.raises(SystemExit) as info:
-        train.check_memory(Config(vocab_size=8, d_model=64))
+        train.check_memory(Config(vocab_size=87, n_head=64))
     assert info.value.code.startswith("not started")
+
+
+def test_check_memory_counts_heads_times_context(monkeypatch):
+    """With gauge 100 and batch 64, a context of 302 passes and 303 is refused for 4 heads, and a context of 303 passes for 1 head."""
+    usual_sizes_with_gauge_100(monkeypatch)
+    monkeypatch.setattr(train, "CONTEXT", 302)
+    assert train.check_memory(Config(vocab_size=8, d_model=64, n_head=4)) is None
+    monkeypatch.setattr(train, "CONTEXT", 303)
+    with pytest.raises(SystemExit) as info:
+        train.check_memory(Config(vocab_size=8, d_model=64, n_head=4))
+    assert info.value.code.startswith("not started")
+    assert train.check_memory(Config(vocab_size=8, d_model=64, n_head=1)) is None
+
+
+def test_check_memory_lets_eight_and_sixteen_heads_start(monkeypatch):
+    """With a gauge of 52, 8 heads and 16 heads pass, and with a gauge of 51 both are refused with 'not started'."""
+    monkeypatch.setattr(train, "memory_gauge", lambda: 52)
+    assert train.check_memory(Config(vocab_size=87, n_head=8)) is None
+    assert train.check_memory(Config(vocab_size=87, n_head=16)) is None
+    monkeypatch.setattr(train, "memory_gauge", lambda: 51)
+    for n_head in (8, 16):
+        with pytest.raises(SystemExit) as info:
+            train.check_memory(Config(vocab_size=87, n_head=n_head))
+        assert info.value.code.startswith("not started")
+
+
+def test_check_memory_needs_more_room_for_more_heads(monkeypatch):
+    """With 32 heads a gauge of 52 is refused and 53 passes, and with 4 heads a gauge of 52 passes."""
+    monkeypatch.setattr(train, "memory_gauge", lambda: 52)
+    with pytest.raises(SystemExit) as info:
+        train.check_memory(Config(vocab_size=87, n_head=32))
+    assert info.value.code.startswith("not started")
+    monkeypatch.setattr(train, "memory_gauge", lambda: 53)
+    assert train.check_memory(Config(vocab_size=87, n_head=32)) is None
+    monkeypatch.setattr(train, "memory_gauge", lambda: 52)
+    assert train.check_memory(Config(vocab_size=87, n_head=4)) is None
+
+
+def test_n_head_is_four():
+    """train.N_HEAD is the whole number 4, and 64 divides evenly by it."""
+    assert isinstance(train.N_HEAD, int)
+    assert train.N_HEAD == 4
+    assert 64 % train.N_HEAD == 0
 
 
 def test_run_name_and_checkpoints_folder_have_the_agreed_values():
-    """RUN is 'position', a non-empty string with no slash, and CHECKPOINTS is the folder Path('checkpoints'). Each kept run has its own name, so a new one does not write over an older one."""
+    """RUN is 'heads-' followed by N_HEAD, a non-empty string with no slash, and CHECKPOINTS is the folder Path('checkpoints'). Each kept run has its own name, so a new one does not write over an older one."""
     assert isinstance(train.RUN, str) and train.RUN
-    assert train.RUN == "position"
+    assert train.RUN == f"heads-{train.N_HEAD}"
     assert "/" not in train.RUN
     assert train.CHECKPOINTS == Path("checkpoints")
 

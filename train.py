@@ -18,11 +18,12 @@ from wgpt.tokenizer import Tokenizer
 BATCH_SIZE = 64                             # pieces of text in one step
 CONTEXT = 128                               # tokens in one piece
 LEARNING_RATE = 1.25                        # the size of a step. Tried for 10,000 steps from three random starts each: 1, 1.1, 1.25 and 1.35 end within luck of each other, 1.25 lowest on average. Larger steps learn sooner and make a rougher run
+N_HEAD = 4                                  # how many heads attention has. Tried for a whole run each: 2, 4 and 8 heads end within luck of each other and below 1 head, 4 lowest. More heads make every step slower
 MAX_NORM = 1.0                              # the cap on a step: a blame longer than this, all tables together, is shortened to it. Without the cap this model was lost from one random start in three. GPT-3 was trained with the same cap
 # after how many steps we look at the model and keep a copy of it: often at first, where it changes fastest. The last one ends the run: 50,000 steps, because this model keeps learning long after 10,000
 MOMENTS = (0, 1, 2, 3, 6, 10, 18, 32, 56, 100, 178, 316, 562, 1_000, 1_778, 3_162, 5_623, 10_000, 17_783, 31_623, 50_000)
 SEED = 0                                    # the same seed gives the same run
-RUN = "position"                            # the name of this run. Its file stays when a later model is trained under another name
+RUN = f"heads-{N_HEAD}"                     # the name of this run, with its number of heads. Its file stays when a later model is trained under another name
 CHECKPOINTS = Path("checkpoints")           # where runs are kept
 MAX_RUN_GB = 0.5                            # a run that would take more memory than this is not started
 
@@ -53,9 +54,10 @@ def memory_gauge():
 
 def check_memory(config):
     """Stops the program before a run that would take too much memory, or when the Mac has too little to hand for it."""
-    # in GB: Python and numpy themselves, plus about sixteen arrays as big as the widest one of a pass over a batch: the scores, the neurons of the MLP, or the shares of attention. Measured: this run takes 0.16 GB
-    widest = max(config.vocab_size, 4 * config.d_model, CONTEXT)
-    needs = 0.03 + 16 * 4 * BATCH_SIZE * CONTEXT * widest / 2**30
+    widest = max(config.vocab_size, 4 * config.d_model)            # how wide the widest array of a pass over a batch is: the scores, or the neurons of the MLP
+    shares = config.n_head * CONTEXT                               # how wide the shares of attention are: every head keeps its own, a number for each token of the text
+    numbers = BATCH_SIZE * CONTEXT * (16 * widest + 2 * shares)    # a pass holds about sixteen arrays as big as the widest, and measured, the shares take the room of two
+    needs = 0.03 + 4 * numbers / 2**30                             # in GB: Python and numpy themselves, plus 4 bytes for each number. Measured: this run takes 0.15 GB
     gauge = memory_gauge()
     if needs > MAX_RUN_GB or gauge - 6 * needs < 50:               # every GB we take lowers the gauge by about 6, and we stay well clear of where macOS starts to swap
         raise SystemExit(f"not started: the run would take {needs:.2f} GB and the memory gauge reads {gauge}")
@@ -90,7 +92,7 @@ if __name__ == "__main__":
     train = np.memmap(DATA / "train.bin", dtype=np.uint16, mode="r")       # read through a memory map, never loaded whole
     valid = np.memmap(DATA / "valid.bin", dtype=np.uint16, mode="r")       # text the model never trains on
     rng = np.random.default_rng(SEED)
-    config = Config(vocab_size=tokenizer.vocab_size, context=CONTEXT)
+    config = Config(vocab_size=tokenizer.vocab_size, context=CONTEXT, n_head=N_HEAD)
     model = GPT(config, rng)                                               # made first, so it starts from the same numbers as the page shows
     check_memory(config)
     kept = fit(model, train, valid, rng)
